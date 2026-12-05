@@ -321,6 +321,9 @@
         "totalPoints": { "type": "number" },
         "gradePercentage": { "type": "number" },
         "aiSnapshots": { "type": "array" },
+        "lastSeenAt": { "type": "number" },
+        "lastSyncedAt": { "type": "number" },
+        "connectionStatus": { "type": "string", "enum": ["ONLINE", "OFFLINE"], "maxLength": 20 },
         "authorizedEmails": { "type": "array", "items": { "type": "string" } },
         "updatedAt": { "type": "string", "format": "date-time" },
         "updatedBy": { "type": "string", "maxLength": 128 }

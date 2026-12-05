@@ -1,22 +1,45 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { Teacher, Proctor, SystemConfig, ExamSchedule } from './types/cbt.ts';
-import { fetchConfig } from './utils/api.ts';
+import { fetchConfig, setStaffAuthToken } from './utils/api.ts';
 import { Navbar } from './components/Navbar.tsx';
-import { StudentPortal } from './components/StudentPortal.tsx';
-import { ExamRunner } from './components/ExamRunner.tsx';
-import { ProctorDashboard } from './components/ProctorDashboard.tsx';
-import { TeacherPortal } from './components/TeacherPortal.tsx';
-import { AdminDashboard } from './components/AdminDashboard.tsx';
-import { DedicatedStudentPortal } from './components/DedicatedStudentPortal.tsx';
 import { StaffLoginPage, StaffRole } from './components/StaffLoginPage.tsx';
 import { DEFAULT_SCHOOL_LOGO } from './utils/defaultLogos.ts';
 import { requestExamFullscreen } from './utils/antiCheat.ts';
 import { startCloudSyncEngine } from './utils/cloudSync.ts';
 import { Maximize, LogOut } from 'lucide-react';
 
+const StudentPortal = lazy(() =>
+  import('./components/StudentPortal.tsx').then(m => ({ default: m.StudentPortal }))
+);
+const ExamRunner = lazy(() =>
+  import('./components/ExamRunner.tsx').then(m => ({ default: m.ExamRunner }))
+);
+const ProctorDashboard = lazy(() =>
+  import('./components/ProctorDashboard.tsx').then(m => ({ default: m.ProctorDashboard }))
+);
+const TeacherPortal = lazy(() =>
+  import('./components/TeacherPortal.tsx').then(m => ({ default: m.TeacherPortal }))
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard.tsx').then(m => ({ default: m.AdminDashboard }))
+);
+const DedicatedStudentPortal = lazy(() =>
+  import('./components/DedicatedStudentPortal.tsx').then(m => ({ default: m.DedicatedStudentPortal }))
+);
+
+function WorkspaceLoader({ label = 'Menyiapkan ruang kerja...' }: { label?: string }) {
+  return (
+    <div className="min-h-[60vh] flex flex-col items-center justify-center px-4 text-slate-600 gap-3">
+      <div className="w-9 h-9 border-[3px] border-blue-600/25 border-t-blue-600 rounded-full animate-spin" />
+      <p className="text-xs font-medium tracking-wide text-slate-500">{label}</p>
+    </div>
+  );
+}
+
 interface StaffSessionState {
   authenticatedRole: StaffRole;
   allowedRoles: StaffRole[];
+  token?: string;
   user: any;
 }
 
@@ -43,9 +66,17 @@ function loadSavedStaffSession(): StaffSessionState | null {
           r === 'pengawas' ||
           (r === 'panitia' && (parsed.authenticatedRole === 'admin' || Boolean(parsed.user?.isPanitia)))
       );
+      if (parsed.authenticatedRole === 'admin' && (typeof parsed.token !== 'string' || !parsed.token.trim())) {
+        return null;
+      }
+      const token = typeof parsed.token === 'string' && parsed.token.trim() ? parsed.token.trim() : undefined;
+      if (token) {
+        setStaffAuthToken(token);
+      }
       return {
         authenticatedRole: parsed.authenticatedRole,
         allowedRoles: sanitizedAllowed.length > 0 ? sanitizedAllowed : [parsed.authenticatedRole],
+        token,
         user: parsed.user,
       };
     }
@@ -198,6 +229,7 @@ export default function App() {
   const handleStaffLoginSuccess = (payload: {
     role: StaffRole;
     allowedRoles: StaffRole[];
+    token?: string;
     user: any;
   }) => {
     const isPanitiaGuru =
@@ -211,9 +243,11 @@ export default function App() {
         ? ['guru', 'panitia', 'pengawas']
         : [payload.role];
 
+    setStaffAuthToken(payload.token || null);
     const nextSession: StaffSessionState = {
       authenticatedRole: payload.role,
       allowedRoles,
+      token: payload.token,
       user: payload.user,
     };
     setStaffSession(nextSession);
@@ -224,6 +258,7 @@ export default function App() {
   };
 
   const handleStaffLogout = () => {
+    setStaffAuthToken(null);
     setStaffSession(null);
     setActiveStaffRole('admin');
     try {
@@ -247,11 +282,11 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-white flex flex-col items-center justify-center text-slate-800 space-y-4">
-        <div className="w-12 h-12 border-4 border-blue-600 border-t-transparent rounded-full animate-spin" />
-        <div className="text-sm font-semibold tracking-wide text-slate-700">
-          Memuat CBT SmartGuard & Database Ujian...
-        </div>
+      <div className="min-h-screen bg-[#f6f8fb] flex flex-col items-center justify-center text-slate-700 gap-3 px-4">
+        <div className="w-10 h-10 border-[3px] border-blue-600/25 border-t-blue-600 rounded-full animate-spin" />
+        <p className="text-sm font-medium text-slate-600">
+          Memuat CBT SmartGuard...
+        </p>
       </div>
     );
   }
@@ -263,80 +298,78 @@ export default function App() {
   if (isStudentPortalMode) {
     if (!studentUser || !studentSessionAuthenticated) {
       return (
-        <DedicatedStudentPortal
-          config={config || ({} as any)}
-          onLoginSuccess={std => {
-            setStudentUser(std);
-            setStudentSessionAuthenticated(true);
-          }}
-          onExitDedicatedPortal={() => {
-            setIsStudentPortalMode(false);
-            setStudentUser(null);
-            setStudentSessionAuthenticated(false);
-            try {
-              window.history.replaceState({}, '', '/');
-            } catch {}
-          }}
-        />
+        <Suspense fallback={<WorkspaceLoader label="Membuka Portal Siswa..." />}>
+          <DedicatedStudentPortal
+            config={config || ({} as any)}
+            onLoginSuccess={std => {
+              setStudentUser(std);
+              setStudentSessionAuthenticated(true);
+            }}
+            onExitDedicatedPortal={() => {
+              setIsStudentPortalMode(false);
+              setStudentUser(null);
+              setStudentSessionAuthenticated(false);
+              try {
+                window.history.replaceState({}, '', '/');
+              } catch {}
+            }}
+          />
+        </Suspense>
       );
     }
 
     if (activeExam) {
       return (
-        <ExamRunner
-          student={studentUser}
-          schedule={activeExam.schedule}
-          questions={activeExam.questions}
-          initialSession={activeExam.session}
-          config={activeExam.config}
-          onExit={() => setActiveExam(null)}
-        />
+        <Suspense fallback={<WorkspaceLoader label="Memuat lembar soal..." />}>
+          <ExamRunner
+            student={studentUser}
+            schedule={activeExam.schedule}
+            questions={activeExam.questions}
+            initialSession={activeExam.session}
+            config={activeExam.config}
+            onExit={() => setActiveExam(null)}
+          />
+        </Suspense>
       );
     }
 
     return (
-      <div className="min-h-screen min-h-[100dvh] bg-slate-50 flex flex-col font-sans">
-        <header className="sticky top-0 z-40 bg-slate-900 text-white px-4 py-2.5 shadow-md flex items-center justify-between border-b border-slate-800">
-          <div className="flex items-center space-x-3">
+      <div className="min-h-screen bg-[#f6f8fb] flex flex-col font-sans text-slate-800">
+        <header className="sticky top-0 z-40 h-14 bg-white/95 backdrop-blur-sm border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
             <img
               src={config?.schoolLogo || DEFAULT_SCHOOL_LOGO}
               alt="Logo Sekolah"
-              className="w-9 h-9 object-contain rounded-xl bg-white border border-slate-700 p-0.5 shrink-0"
+              className="w-8 h-8 object-contain rounded-lg bg-white border border-slate-200 p-0.5 shrink-0"
             />
             <div className="min-w-0">
-              <div className="flex items-center space-x-2">
-                <span className="font-extrabold text-xs tracking-wide text-white">
-                  PORTAL UJIAN SISWA
-                </span>
-                <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-blue-600 text-white font-mono">
-                  TERKUNCI
-                </span>
+              <div className="text-xs sm:text-sm font-bold tracking-tight text-slate-900 truncate">
+                {studentUser?.name || studentUser?.studentName}
               </div>
-              <div className="text-[11px] text-slate-300 font-medium truncate max-w-[200px] sm:max-w-md">
-                <b>{studentUser?.name || studentUser?.studentName}</b> • Kelas{' '}
-                {studentUser?.classRoom || studentUser?.class || '-'} • NISN {studentUser?.nisn}
+              <div className="text-[11px] text-slate-500 font-medium truncate">
+                {studentUser?.classRoom || studentUser?.class || '-'} · NISN {studentUser?.nisn}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
               onClick={() => requestExamFullscreen()}
-              className="flex items-center space-x-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer active:scale-95"
-              title="Kunci Layar Penuh (F11 / Mobile Fullscreen)"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              title="Aktifkan Layar Penuh"
             >
               <Maximize className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Layar Penuh (F11)</span>
+              <span className="hidden sm:inline">Layar Penuh</span>
             </button>
 
             <button
+              type="button"
               onClick={() => {
-                if (confirm('Keluar dari sesi ujian siswa ini?')) {
-                  setStudentUser(null);
-                  setStudentSessionAuthenticated(false);
-                }
+                setStudentUser(null);
+                setStudentSessionAuthenticated(false);
               }}
-              className="flex items-center space-x-1 px-3 py-1.5 bg-slate-800 hover:bg-rose-900/70 text-slate-300 hover:text-white rounded-xl text-xs font-semibold transition border border-slate-700 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] bg-slate-100 hover:bg-rose-50 text-slate-700 hover:text-rose-700 rounded-xl text-xs font-semibold transition-colors border border-slate-200 hover:border-rose-200 cursor-pointer whitespace-nowrap"
               title="Keluar dari akun siswa"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -346,13 +379,15 @@ export default function App() {
         </header>
 
         <main className="flex-1">
-          {config && (
-            <StudentPortal
-              student={studentUser}
-              config={config}
-              onExamStarted={data => setActiveExam(data)}
-            />
-          )}
+          <Suspense fallback={<WorkspaceLoader label="Memuat daftar ujian..." />}>
+            {config && (
+              <StudentPortal
+                student={studentUser}
+                config={config}
+                onExamStarted={data => setActiveExam(data)}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
     );
@@ -413,9 +448,7 @@ export default function App() {
         };
 
   return (
-    <div
-      className={`min-h-screen ${effectiveRole === 'guru' ? 'bg-white' : 'bg-slate-50'} text-slate-800 flex flex-col font-sans`}
-    >
+    <div className="min-h-screen bg-[#f6f8fb] text-slate-800 flex flex-col font-sans">
       <Navbar
         authenticatedRole={staffSession.authenticatedRole}
         allowedRoles={staffSession.allowedRoles}
@@ -427,37 +460,41 @@ export default function App() {
         onOpenStudentPortal={handleOpenStudentPortal}
       />
 
-      <main className={`flex-1 ${effectiveRole === 'guru' ? 'bg-white' : ''}`}>
-        {effectiveRole === 'pengawas' && <ProctorDashboard proctor={proctorProp} />}
+      <main className="flex-1">
+        <Suspense fallback={<WorkspaceLoader />}>
+          {effectiveRole === 'pengawas' && <ProctorDashboard proctor={proctorProp} />}
 
-        {effectiveRole === 'guru' && (
-          <TeacherPortal
-            teacher={teacherProp}
-            allowAllSubjects={staffSession.authenticatedRole === 'admin' || isPanitiaTeacher}
-          />
-        )}
+          {effectiveRole === 'guru' && (
+            <TeacherPortal
+              teacher={teacherProp}
+              allowAllSubjects={staffSession.authenticatedRole === 'admin' || isPanitiaTeacher}
+            />
+          )}
 
-        {effectiveRole === 'panitia' && isPanitiaTeacher && config && (
-          <AdminDashboard
-            initialConfig={config}
-            restrictedTabs={['mapel', 'pengawas', 'ruang', 'siswa', 'jadwal']}
-            panitiaUser={staffSession.user}
-          />
-        )}
+          {effectiveRole === 'panitia' && isPanitiaTeacher && config && (
+            <AdminDashboard
+              initialConfig={config}
+              restrictedTabs={['mapel', 'pengawas', 'ruang', 'siswa', 'jadwal']}
+              panitiaUser={staffSession.user}
+            />
+          )}
 
-        {effectiveRole === 'admin' && staffSession.authenticatedRole === 'admin' && config && (
-          <AdminDashboard initialConfig={config} />
-        )}
+          {effectiveRole === 'admin' && staffSession.authenticatedRole === 'admin' && config && (
+            <AdminDashboard initialConfig={config} />
+          )}
+        </Suspense>
       </main>
 
-      <footer className="bg-white border-t border-slate-200 text-slate-600 text-xs py-4 px-4 text-center">
+      <footer className="bg-white border-t border-slate-200/90 text-slate-500 text-xs py-3.5 px-4">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
           <div>
-            <b className="text-slate-800">{config?.schoolName || 'SMP NEGERI 2 SITURAJA'}</b> •
-            Sistem Ujian Online CBT Anti-Curang Terpusat
+            <span className="font-semibold text-slate-700">
+              {config?.schoolName || 'SMP NEGERI 2 SITURAJA'}
+            </span>{' '}
+            · CBT SmartGuard
           </div>
-          <div className="text-[11px] text-slate-500">
-            Kapasitas 500+ Siswa • Fullscreen Lock • NTP Time Sync • RBAC Terverifikasi
+          <div className="text-[11px] text-slate-400">
+            TP {config?.academicYear || '2025/2026'}
           </div>
         </div>
       </footer>

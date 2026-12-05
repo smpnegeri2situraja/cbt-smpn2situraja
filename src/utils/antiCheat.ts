@@ -40,28 +40,29 @@ export function playViolationAlarm(type: 'warning' | 'lock' = 'warning') {
 }
 
 export function requestExamFullscreen(): Promise<void> {
-  const elem = document.documentElement as any;
-  if (elem.requestFullscreen) {
-    return elem.requestFullscreen();
-  } else if (elem.webkitRequestFullscreen) {
-    return elem.webkitRequestFullscreen();
-  } else if (elem.msRequestFullscreen) {
-    return elem.msRequestFullscreen();
+  try {
+    const elem = document.documentElement;
+    if (typeof elem.requestFullscreen === 'function') {
+      return Promise.resolve(elem.requestFullscreen()).catch(() => undefined);
+    }
+  } catch {
+    // Ignore blocked fullscreen permission errors
   }
   return Promise.resolve();
 }
 
 export function exitExamFullscreen(): Promise<void> {
-  const doc = document as any;
-  if (doc.exitFullscreen && doc.fullscreenElement) {
-    return doc.exitFullscreen();
-  } else if (doc.webkitExitFullscreen && doc.webkitFullscreenElement) {
-    return doc.webkitExitFullscreen();
+  try {
+    if (!document.fullscreenElement) return Promise.resolve();
+    if (typeof document.exitFullscreen === 'function') {
+      return Promise.resolve(document.exitFullscreen()).catch(() => undefined);
+    }
+  } catch {
+    // Ignore exitFullscreen permission errors
   }
   return Promise.resolve();
 }
 
 export function isFullscreen(): boolean {
-  const doc = document as any;
-  return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement || doc.msFullscreenElement);
+  return Boolean(document.fullscreenElement);
 }

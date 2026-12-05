@@ -367,6 +367,7 @@ service cloud.firestore {
           'roomName', 'sessionShift', 'status', 'startedAt', 'finishedAt', 'remainingSeconds',
           'answers', 'doubtfulAnswers', 'essayCorrections', 'violations', 'lockCount',
           'unlockLog', 'score', 'totalPoints', 'gradePercentage', 'aiSnapshots',
+          'lastSeenAt', 'lastSyncedAt', 'connectionStatus',
           'authorizedEmails', 'updatedAt', 'updatedBy'
         ])
         && isValidId(data.id)
@@ -391,6 +392,9 @@ service cloud.firestore {
         && isOptionalNumber(data, 'totalPoints')
         && isOptionalNumber(data, 'gradePercentage')
         && isOptionalBoundedList(data, 'aiSnapshots', 200)
+        && isOptionalNumber(data, 'lastSeenAt')
+        && isOptionalNumber(data, 'lastSyncedAt')
+        && (!('connectionStatus' in data) || data.connectionStatus in ['ONLINE', 'OFFLINE'])
         && isOptionalAuthorizedEmails(data)
         && isValidOwnerStamp(data);
     }
@@ -592,9 +596,9 @@ service cloud.firestore {
         && isValidStudentExamSession(incoming())
         && incoming().id == existing().id
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['scheduleId', 'studentId', 'studentNisn', 'studentName', 'studentClass', 'roomName', 'sessionShift', 'status', 'startedAt', 'finishedAt', 'remainingSeconds', 'answers', 'doubtfulAnswers', 'essayCorrections', 'violations', 'lockCount', 'unlockLog', 'score', 'totalPoints', 'gradePercentage', 'aiSnapshots', 'authorizedEmails', 'updatedAt', 'updatedBy']))
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['scheduleId', 'studentId', 'studentNisn', 'studentName', 'studentClass', 'roomName', 'sessionShift', 'status', 'startedAt', 'finishedAt', 'remainingSeconds', 'answers', 'doubtfulAnswers', 'essayCorrections', 'violations', 'lockCount', 'unlockLog', 'score', 'totalPoints', 'gradePercentage', 'aiSnapshots', 'lastSeenAt', 'lastSyncedAt', 'connectionStatus', 'authorizedEmails', 'updatedAt', 'updatedBy']))
           || (isTeacherStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['essayCorrections', 'score', 'totalPoints', 'gradePercentage', 'authorizedEmails', 'updatedAt', 'updatedBy']))
-          || (isProctorStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'unlockLog', 'lockCount', 'violations', 'authorizedEmails', 'updatedAt', 'updatedBy']))
+          || (isProctorStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'unlockLog', 'lockCount', 'violations', 'lastSeenAt', 'lastSyncedAt', 'connectionStatus', 'authorizedEmails', 'updatedAt', 'updatedBy']))
         );
       allow delete: if isValidId(sessionId) && isAdmin();
     }

@@ -565,6 +565,9 @@ function normalizeSession(ses: StudentExamSession, uid: string, sharedEmails: st
     totalPoints: optionalNum(ses.totalPoints),
     gradePercentage: optionalNum(ses.gradePercentage),
     aiSnapshots: Array.isArray(ses.aiSnapshots) ? ses.aiSnapshots.slice(0, 200) : undefined,
+    lastSeenAt: optionalNum(ses.lastSeenAt),
+    lastSyncedAt: optionalNum(ses.lastSyncedAt),
+    connectionStatus: ses.connectionStatus === 'ONLINE' || ses.connectionStatus === 'OFFLINE' ? ses.connectionStatus : undefined,
     authorizedEmails: withAuthorizedEmails((ses as any).authorizedEmails, sharedEmails),
     updatedAt: serverTimestamp(),
     updatedBy: uid,
@@ -1018,7 +1021,22 @@ function normalizeDocForCollection(
 
 export async function patchSessionInFirestore(
   sessionId: string,
-  patch: Partial<Pick<StudentExamSession, 'essayCorrections' | 'score' | 'totalPoints' | 'gradePercentage' | 'status' | 'unlockLog' | 'lockCount' | 'violations'>>,
+  patch: Partial<
+    Pick<
+      StudentExamSession,
+      | 'essayCorrections'
+      | 'score'
+      | 'totalPoints'
+      | 'gradePercentage'
+      | 'status'
+      | 'unlockLog'
+      | 'lockCount'
+      | 'violations'
+      | 'lastSeenAt'
+      | 'lastSyncedAt'
+      | 'connectionStatus'
+    >
+  >,
   fullRecordFallback?: StudentExamSession
 ): Promise<void> {
   const uid = requireVerifiedFirebaseUid();
@@ -1057,6 +1075,9 @@ export async function patchSessionInFirestore(
     if (patch.unlockLog !== undefined) partialPayload.unlockLog = patch.unlockLog;
     if (patch.lockCount !== undefined) partialPayload.lockCount = patch.lockCount;
     if (patch.violations !== undefined) partialPayload.violations = patch.violations;
+    if (patch.lastSeenAt !== undefined) partialPayload.lastSeenAt = patch.lastSeenAt;
+    if (patch.lastSyncedAt !== undefined) partialPayload.lastSyncedAt = patch.lastSyncedAt;
+    if (patch.connectionStatus !== undefined) partialPayload.connectionStatus = patch.connectionStatus;
 
     await updateDoc(docRef, stripUndefined(partialPayload));
   } catch (err) {

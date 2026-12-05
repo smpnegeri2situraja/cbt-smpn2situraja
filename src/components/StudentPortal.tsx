@@ -5,10 +5,20 @@ import {
   fetchClasses,
   fetchConfig,
   fetchSchoolProfile,
+  fetchServerTime,
   startExamSession,
   fetchStudentScoreRecap,
+  subscribeRealtimeStream,
   StudentScoreRecapItem,
 } from '../utils/api.ts';
+import {
+  loadActiveExamSnapshotForStudent,
+  loadStudentPortalCache,
+  saveStudentPortalCache,
+  clearOfflineExamSnapshot,
+  flushOfflineExamQueue,
+  OfflineExamSnapshot,
+} from '../utils/offlineExamSync.ts';
 import { requestExamFullscreen } from '../utils/antiCheat.ts';
 import { DEFAULT_SCHOOL_LOGO } from '../utils/defaultLogos.ts';
 import {
@@ -21,10 +31,12 @@ import {
   CheckCircle2,
   AlertTriangle,
   Play,
-  Zap,
+  Lock,
   Award,
   Search,
   RefreshCw,
+  WifiOff,
+  RotateCcw,
 } from 'lucide-react';
 
 interface StudentPortalProps {
@@ -61,6 +73,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   );
   const [recapLoading, setRecapLoading] = useState(false);
   const [recapSearch, setRecapSearch] = useState('');
+  const [isOffline, setIsOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+  const [offlineResumeSnap, setOfflineResumeSnap] = useState<OfflineExamSnapshot | null>(() =>
+    student?.id ? loadActiveExamSnapshotForStudent(student.id) : null
+  );
+  const [syncingPendingFinish, setSyncingPendingFinish] = useState(false);
 
   useEffect(() => {
     setLiveConfig(config);
@@ -69,7 +88,76 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   useEffect(() => {
     let active = true;
 
+    const filterRelevantSchedules = (list: ExamSchedule[], clsList: ClassRoomGroup[]) => {
+      const studentClass = String(student?.classRoom || '').trim();
+      const matchedClassGroup = Array.isArray(clsList)
+        ? clsList.find(c => c.name.trim().toLowerCase() === studentClass.toLowerCase())
+        : undefined;
+      const studentGradeLevel = matchedClassGroup?.gradeLevel?.trim() || '';
+
+      return list.filter(s => {
+        if (!s) return false;
+        const targetClasses = Array.isArray(s.targetClasses) ? s.targetClasses : [];
+        if (targetClasses.length === 0 || targetClasses.some(tc => typeof tc === 'string' && tc.toLowerCase().includes('semua'))) {
+          return true;
+        }
+        if (studentClass && targetClasses.some(tc => typeof tc === 'string' && tc.toLowerCase() === studentClass.toLowerCase())) {
+          return true;
+        }
+        if (s.gradeLevel && s.gradeLevel !== 'Semua Tingkat') {
+          if (studentGradeLevel && s.gradeLevel.trim().toLowerCase() === studentGradeLevel.toLowerCase()) {
+            return true;
+          }
+          const num = s.gradeLevel.replace(/\D/g, '');
+          if (num && studentClass && studentClass.includes(num)) {
+            return true;
+          }
+        }
+        if (!studentClass) return true;
+        return false;
+      });
+    };
+
+    // Hydrate from cached offline data immediately while online request runs
+    if (student?.id) {
+      const snap = loadActiveExamSnapshotForStudent(student.id);
+      setOfflineResumeSnap(snap);
+      const cachedPortal = loadStudentPortalCache(student.id);
+      if (cachedPortal && cachedPortal.schedules?.length > 0 && schedules.length === 0) {
+        setSchedules(cachedPortal.schedules);
+        if (cachedPortal.config) setLiveConfig(cachedPortal.config);
+        if (Array.isArray(cachedPortal.scoreRecapItems)) {
+          setScoreRecapItems(cachedPortal.scoreRecapItems);
+        }
+      }
+    }
+
     const loadStudentSchedules = async () => {
+      // Check offline snapshot & auto-flush pending finish or purge if Admin reset/finished it
+      if (student?.id) {
+        const snap = loadActiveExamSnapshotForStudent(student.id);
+        setOfflineResumeSnap(snap);
+        if (snap && (typeof navigator === 'undefined' || navigator.onLine)) {
+          try {
+            const serverCheck = await fetchServerTime(snap.sessionId);
+            if (!serverCheck.isOfflineFallback && (serverCheck.isReset || serverCheck.status === 'SUBMITTED')) {
+              clearOfflineExamSnapshot(snap.sessionId, student.id);
+              if (active) setOfflineResumeSnap(null);
+            } else if (snap.pendingFinish) {
+              setSyncingPendingFinish(true);
+              const flushed = await flushOfflineExamQueue(snap.sessionId);
+              if ((flushed.submitted || flushed.wasReset) && active) {
+                setOfflineResumeSnap(null);
+              }
+            }
+          } catch {
+            // Will retry on reconnect
+          } finally {
+            if (active) setSyncingPendingFinish(false);
+          }
+        }
+      }
+
       try {
         const [list, clsList, latestCfg, latestProfile, recapData] = await Promise.all([
           fetchSchedules(),
@@ -79,6 +167,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           student?.id ? fetchStudentScoreRecap(student.id).catch(() => null) : Promise.resolve(null),
         ]);
         if (!active) return;
+        setIsOffline(false);
         if (latestCfg) setLiveConfig(latestCfg);
         if (latestProfile) setSchoolProfile(latestProfile);
         if (recapData) {
@@ -86,38 +175,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           setShowScoreRecapValues(recapData.showScoreAfterSubmit !== false);
         }
         if (!Array.isArray(list)) {
-          setSchedules([]);
           return;
         }
 
-        const studentClass = String(student?.classRoom || '').trim();
-        const matchedClassGroup = Array.isArray(clsList)
-          ? clsList.find(c => c.name.trim().toLowerCase() === studentClass.toLowerCase())
-          : undefined;
-        const studentGradeLevel = matchedClassGroup?.gradeLevel?.trim() || '';
-
-        const relevant = list.filter(s => {
-          if (!s) return false;
-          const targetClasses = Array.isArray(s.targetClasses) ? s.targetClasses : [];
-          if (targetClasses.length === 0 || targetClasses.some(tc => typeof tc === 'string' && tc.toLowerCase().includes('semua'))) {
-            return true;
-          }
-          if (studentClass && targetClasses.some(tc => typeof tc === 'string' && tc.toLowerCase() === studentClass.toLowerCase())) {
-            return true;
-          }
-          if (s.gradeLevel && s.gradeLevel !== 'Semua Tingkat') {
-            if (studentGradeLevel && s.gradeLevel.trim().toLowerCase() === studentGradeLevel.toLowerCase()) {
-              return true;
-            }
-            const num = s.gradeLevel.replace(/\D/g, '');
-            if (num && studentClass && studentClass.includes(num)) {
-              return true;
-            }
-          }
-          if (!studentClass) return true;
-          return false;
-        });
-
+        const relevant = filterRelevantSchedules(list, clsList);
         setSchedules(relevant);
         setSelectedSchedule(prev => {
           if (prev) {
@@ -126,13 +187,48 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           }
           return relevant.find(s => s.status === 'active') || relevant[0] || null;
         });
+
+        if (student?.id) {
+          saveStudentPortalCache(student.id, {
+            schedules: relevant,
+            config: latestCfg || undefined,
+            scoreRecapItems: recapData?.items,
+            showScoreAfterSubmit: recapData?.showScoreAfterSubmit,
+          });
+        }
       } catch (err) {
-        console.warn('Failed to load schedules in StudentPortal:', err);
+        if (!active) return;
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setIsOffline(true);
+        }
+        console.warn('Gagal memuat jadwal terbaru, menggunakan cache lokal:', err);
       }
     };
 
     loadStudentSchedules();
-    const interval = setInterval(loadStudentSchedules, 4000);
+    const interval = setInterval(loadStudentSchedules, 5000);
+    const unsubscribeSse = subscribeRealtimeStream(
+      { roomName: student?.roomName },
+      evt => {
+        if (
+          evt.type === 'schedule_update' ||
+          evt.type === 'config_update' ||
+          evt.type === 'session_update' ||
+          evt.type === 'session_reset'
+        ) {
+          void loadStudentSchedules();
+        }
+      }
+    );
+
+    const handleOnline = () => {
+      setIsOffline(false);
+      void loadStudentSchedules();
+    };
+    const handleOffline = () => {
+      setIsOffline(true);
+    };
+
     const handleSyncEvent = (e?: any) => {
       if (e?.type === 'cbt_config_updated' && e?.detail) {
         setLiveConfig(prev => ({ ...(prev || config), ...e.detail }));
@@ -149,17 +245,22 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     };
     window.addEventListener('cbt_cloud_updated', handleSyncEvent);
     window.addEventListener('cbt_config_updated', handleSyncEvent);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     return () => {
       active = false;
       clearInterval(interval);
+      unsubscribeSse();
       window.removeEventListener('cbt_cloud_updated', handleSyncEvent);
       window.removeEventListener('cbt_config_updated', handleSyncEvent);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       if (cameraStream) {
         cameraStream.getTracks().forEach(t => t.stop());
       }
     };
-  }, [student?.classRoom, student?.id]);
+  }, [student?.classRoom, student?.id, student?.roomName]);
 
   const handleRefreshScoreRecap = async () => {
     if (!student?.id) return;
@@ -207,6 +308,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
   const initCameraTest = async () => {
     try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraReady(false);
+        return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: 320, height: 240, frameRate: 15 },
         audio: false,
@@ -217,6 +322,27 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       console.warn('Camera not available or permitted:', err);
       setCameraReady(false);
     }
+  };
+
+  const handleResumeOfflineExam = async () => {
+    if (!offlineResumeSnap) return;
+    if (liveConfig.lockscreenStrict) {
+      try {
+        await requestExamFullscreen();
+      } catch {
+        // Ignore fullscreen error on resume
+      }
+    }
+    onExamStarted({
+      session: {
+        ...offlineResumeSnap.session,
+        answers: offlineResumeSnap.answers,
+        doubtfulAnswers: offlineResumeSnap.doubtfulAnswers,
+      },
+      schedule: offlineResumeSnap.schedule,
+      questions: offlineResumeSnap.questions,
+      config: offlineResumeSnap.config || liveConfig,
+    });
   };
 
   const handleStartExam = async () => {
@@ -268,89 +394,121 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const activeSemester = schoolProfile?.semester || liveConfig?.semester || 'Ganjil';
 
   return (
-    <div className="max-w-5xl mx-auto px-4 py-8 space-y-6">
-      {/* Active Exam Banner */}
-      {activeExamTitle && (
-        <div className="bg-gradient-to-r from-blue-700 via-indigo-700 to-purple-800 rounded-2xl p-4 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center space-x-3">
-            <img
-              src={activeSchoolLogo}
-              alt="Logo Sekolah"
-              className="w-10 h-10 object-contain bg-white rounded-xl p-0.5 shadow-xs shrink-0"
-            />
-            <div>
-              <div className="text-[11px] font-bold text-blue-200 uppercase tracking-widest">
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
+      {/* Unified Active Exam & Student Identity Card */}
+      <div className="bg-white rounded-2xl overflow-hidden text-slate-800 border border-slate-200 shadow-xs">
+        {activeExamTitle && (
+          <div className="bg-slate-50 border-b border-slate-200 px-5 sm:px-6 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">
                 {activeSchoolName}
-              </div>
-              <h2 className="text-base font-black tracking-wide text-white">
+              </span>
+              <span className="text-slate-300 hidden sm:inline">·</span>
+              <span className="text-xs font-bold tracking-tight text-slate-900">
                 {activeExamTitle}
-              </h2>
+              </span>
             </div>
-          </div>
-          <div className="text-left sm:text-right text-xs shrink-0">
-            <span className="inline-block px-3.5 py-1.5 bg-white/15 backdrop-blur-xs rounded-full font-bold whitespace-nowrap border border-white/20">
-              TP {activeAcademicYear} • Semester {activeSemester}
+            <span className="text-[11px] font-medium text-slate-500 whitespace-nowrap tabular-nums">
+              TP {activeAcademicYear} · Semester {activeSemester}
             </span>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Student Identity Card */}
-      <div className="bg-white rounded-2xl p-6 text-slate-800 border border-slate-200 shadow-xs">
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-          <div className="flex items-center space-x-4">
+        <div className="p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
             <img
               src={activeSchoolLogo}
               alt="Logo Sekolah"
-              className="w-16 h-16 rounded-2xl object-contain bg-white border border-slate-200 p-1 shadow-2xs shrink-0"
+              className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl object-contain bg-white border border-slate-200 p-1 shrink-0"
             />
             <div>
-              <div className="flex items-center space-x-2">
-                <h1 className="text-xl font-bold text-slate-900">{student?.name || 'Peserta Ujian'}</h1>
-                <span className="text-xs bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-0.5 rounded-full font-semibold">
-                  Peserta Terverifikasi
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
+                  {student?.name || 'Peserta Ujian'}
+                </h1>
+                <span className="inline-flex items-center gap-1 text-xs text-emerald-700 font-semibold">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Terverifikasi</span>
                 </span>
               </div>
-              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600 mt-1.5 font-mono">
-                <span>NISN: <b className="text-slate-800">{student?.nisn || '-'}</b></span>
-                <span>• No. Peserta: <b className="text-slate-800">{student?.noPeserta || '-'}</b></span>
-                <span>• Kelas: <b className="text-slate-800">{student?.classRoom || '-'}</b></span>
-                <span>• Ruangan: <b className="text-slate-800">{student?.roomName || '-'}</b></span>
-                <span>
-                  • Sesi:{' '}
-                  <b className="text-indigo-700">
-                    {student?.sessionShift || 'Sesi 0'}
-                    {(student?.sessionShift || 'Sesi 0') === 'Sesi 0' ? ' (Otomatis)' : ''}
-                  </b>
-                </span>
+              <div className="flex flex-wrap gap-x-2.5 gap-y-1 text-xs text-slate-600 mt-1.5 font-mono tabular-nums">
+                <span>NISN <strong className="text-slate-900">{student?.nisn || '-'}</strong></span>
+                <span className="text-slate-300">·</span>
+                <span>No. Peserta <strong className="text-slate-900">{student?.noPeserta || '-'}</strong></span>
+                <span className="text-slate-300">·</span>
+                <span>Kelas <strong className="text-slate-900">{student?.classRoom || '-'}</strong></span>
+                <span className="text-slate-300">·</span>
+                <span>Ruang <strong className="text-slate-900">{student?.roomName || '-'}</strong></span>
+                <span className="text-slate-300">·</span>
+                <strong className="text-blue-700">
+                  {student?.sessionShift || 'Sesi 0'}
+                  {(student?.sessionShift || 'Sesi 0') === 'Sesi 0' ? ' (Otomatis)' : ''}
+                </strong>
               </div>
-            </div>
-          </div>
-
-          <div className="flex items-center space-x-2 bg-slate-50 border border-slate-200 px-3.5 py-2 rounded-xl text-xs text-slate-700">
-            <Zap className="w-4 h-4 text-amber-500" />
-            <div>
-              <div className="text-[10px] text-slate-500">Mode Ringan (HP Rendah):</div>
-              <div className="font-bold text-emerald-700">Aktif (Hemat Baterai & Kuota)</div>
             </div>
           </div>
         </div>
       </div>
 
+      {/* Offline Mode & Saved Session Recovery Banner */}
+      {(isOffline || offlineResumeSnap) && (
+        <div className="space-y-3">
+          {isOffline && (
+            <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl p-4 flex items-center gap-3 text-xs font-medium">
+              <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                Koneksi internet perangkat sedang terputus. Anda tetap dapat melanjutkan pengerjaan tes yang tersimpan di perangkat.
+              </span>
+            </div>
+          )}
+
+          {offlineResumeSnap && (
+            <div className="bg-blue-50/70 border border-blue-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <RotateCcw className="w-4 h-4 text-blue-700" />
+                  <span className="text-xs font-bold uppercase tracking-wide text-blue-800 tabular-nums">
+                    Sesi Tersimpan Lokal ({Object.keys(offlineResumeSnap.answers || {}).length}/{offlineResumeSnap.questions.length} Soal Terjawab)
+                  </span>
+                </div>
+                <div className="text-sm font-bold text-slate-900">
+                  {offlineResumeSnap.schedule.subjectName} — {offlineResumeSnap.schedule.title}
+                </div>
+                <p className="text-xs text-slate-600">
+                  {offlineResumeSnap.pendingFinish
+                    ? syncingPendingFinish
+                      ? 'Sedang mengirim jawaban akhir ke server...'
+                      : 'Pengiriman akhir tertunda karena offline — klik Lanjutkan atau tunggu koneksi kembali untuk mengirim otomatis.'
+                    : 'Progres jawaban terakhir Anda aman tersimpan di perangkat. Anda dapat langsung melanjutkan ujian.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleResumeOfflineExam()}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center justify-center gap-2 shrink-0 cursor-pointer transition-colors"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>Lanjutkan Ujian</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Portal Menu Switcher (Daftar Ujian vs Rekap Nilai) */}
-      <div className="bg-white rounded-2xl p-2 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+      <div className="bg-white rounded-2xl p-1.5 border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => setActivePortalMenu('ujian')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-2 transition whitespace-nowrap cursor-pointer ${
+            className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
               activePortalMenu === 'ujian'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'text-slate-700 hover:bg-slate-100'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <Calendar className="w-4 h-4" />
-            <span>Daftar & Mulai Ujian</span>
+            <span>Daftar Ujian</span>
           </button>
 
           <button
@@ -359,38 +517,38 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               setActivePortalMenu('nilai');
               void handleRefreshScoreRecap();
             }}
-            className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-2 transition whitespace-nowrap cursor-pointer ${
+            className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
               activePortalMenu === 'nilai'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'text-slate-700 hover:bg-slate-100'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <Award className="w-4 h-4" />
-            <span>Rekap Nilai ({scoreRecapItems.length})</span>
+            <span className="tabular-nums">Rekap Nilai ({scoreRecapItems.length})</span>
           </button>
         </div>
 
-        <span className="text-[11px] text-slate-500 px-2 hidden sm:inline">
+        <span className="text-[11px] text-slate-500 px-3 hidden sm:inline">
           {activePortalMenu === 'ujian'
-            ? 'Pilih jadwal aktif lalu masukkan token untuk mengerjakan soal'
-            : 'Menampilkan hasil mata pelajaran yang telah selesai dikerjakan'}
+            ? 'Pilih jadwal aktif lalu masukkan token untuk mulai'
+            : 'Hasil mata pelajaran yang telah selesai dikerjakan'}
         </span>
       </div>
 
       {activePortalMenu === 'nilai' ? (
-        <div className="space-y-6">
+        <div className="space-y-5">
           {/* Summary Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-              <div className="text-xs font-semibold text-slate-500">Mapel Dikerjakan</div>
-              <div className="text-2xl font-black font-mono tabular-nums text-slate-900 mt-1">
+              <div className="text-xs font-medium text-slate-500">Mapel Dikerjakan</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 {recapSummary.totalCompleted}
               </div>
             </div>
 
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-              <div className="text-xs font-semibold text-slate-500">Rata-Rata Nilai</div>
-              <div className="text-2xl font-black font-mono tabular-nums text-blue-700 mt-1">
+              <div className="text-xs font-medium text-slate-500">Rata-Rata Nilai</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-blue-700 mt-1">
                 {showScoreRecapValues && recapSummary.averageGrade !== null
                   ? recapSummary.averageGrade
                   : '-'}
@@ -398,8 +556,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             </div>
 
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-              <div className="text-xs font-semibold text-slate-500">Nilai Tertinggi</div>
-              <div className="text-2xl font-black font-mono tabular-nums text-emerald-700 mt-1">
+              <div className="text-xs font-medium text-slate-500">Nilai Tertinggi</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
                 {showScoreRecapValues && recapSummary.highestGrade !== null
                   ? recapSummary.highestGrade
                   : '-'}
@@ -407,8 +565,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             </div>
 
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-              <div className="text-xs font-semibold text-slate-500">Ketuntasan (≥ KKM)</div>
-              <div className="text-2xl font-black font-mono tabular-nums text-slate-900 mt-1">
+              <div className="text-xs font-medium text-slate-500">Ketuntasan (≥ KKM)</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                 {showScoreRecapValues
                   ? `${recapSummary.passedCount}/${recapSummary.totalCompleted}`
                   : '-'}
@@ -417,10 +575,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           </div>
 
           {/* Rekap Table Card */}
-          <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
+          <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 shadow-xs space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200">
               <div>
-                <h2 className="text-base font-bold text-slate-900 flex items-center space-x-2">
+                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                   <Award className="w-5 h-5 text-blue-600" />
                   <span>Rekap Nilai Ujian Per Mata Pelajaran</span>
                 </h2>
@@ -430,21 +588,21 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                <div className="relative flex-1 sm:flex-initial">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={recapSearch}
                     onChange={e => setRecapSearch(e.target.value)}
                     placeholder="Cari mata pelajaran..."
-                    className="pl-8 pr-3 py-1.5 text-xs rounded-xl border border-slate-300 bg-white text-slate-800 font-medium focus:outline-none focus:border-blue-500"
+                    className="w-full min-h-[38px] pl-8 pr-3 py-1.5 text-xs rounded-xl border border-slate-300 bg-white text-slate-800 font-medium focus:outline-none focus:border-blue-500"
                   />
                 </div>
                 <button
                   type="button"
                   onClick={handleRefreshScoreRecap}
                   disabled={recapLoading}
-                  className="p-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 transition cursor-pointer"
+                  className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer"
                   title="Muat Ulang Rekap Nilai"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${recapLoading ? 'animate-spin' : ''}`} />
@@ -453,7 +611,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             </div>
 
             {!showScoreRecapValues && scoreRecapItems.length > 0 && (
-              <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 font-medium">
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 font-medium">
                 Pengumuman nilai sementara disembunyikan oleh Administrator / Guru Mata Pelajaran. Riwayat ujian yang telah Anda selesaikan tetap tercatat di bawah ini.
               </div>
             )}
@@ -469,7 +627,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 <button
                   type="button"
                   onClick={() => setActivePortalMenu('ujian')}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+                  className="min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer"
                 >
                   Lihat Daftar Ujian
                 </button>
@@ -479,10 +637,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 Tidak ada hasil mata pelajaran yang cocok dengan pencarian &ldquo;{recapSearch}&rdquo;.
               </div>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto cbt-scroll">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-slate-200 text-slate-500 font-bold">
+                    <tr className="border-b border-slate-200 text-slate-500 font-semibold">
                       <th className="py-2.5 px-3">Mata Pelajaran / Ujian</th>
                       <th className="py-2.5 px-3">Waktu Selesai</th>
                       <th className="py-2.5 px-3 text-right">Dijawab</th>
@@ -491,11 +649,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       <th className="py-2.5 px-3">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200">
+                  <tbody className="divide-y divide-slate-100">
                     {filteredRecapItems.map(item => (
-                      <tr key={item.sessionId} className="hover:bg-slate-50/80 transition">
+                      <tr key={item.sessionId} className="hover:bg-slate-50/80 transition-colors">
                         <td className="py-3 px-3">
-                          <div className="font-bold text-slate-900">{item.subjectName}</div>
+                          <div className="font-semibold text-slate-900">{item.subjectName}</div>
                           <div className="text-[11px] text-slate-500 mt-0.5">
                             {item.examTitle}
                             {item.subjectCode ? ` · ${item.subjectCode}` : ''}
@@ -524,7 +682,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                           {showScoreRecapValues && item.gradePercentage !== null ? (
                             <div>
                               <span
-                                className={`text-sm font-black ${
+                                className={`text-sm font-bold ${
                                   item.isPassed ? 'text-emerald-700' : 'text-rose-700'
                                 }`}
                               >
@@ -537,23 +695,23 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                               )}
                             </div>
                           ) : (
-                            <span className="text-slate-400 font-semibold">Disembunyikan</span>
+                            <span className="text-slate-400 font-medium">Disembunyikan</span>
                           )}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
                           {!showScoreRecapValues ? (
-                            <span className="text-slate-600 font-semibold">Sudah Dikerjakan</span>
+                            <span className="text-slate-600 font-medium">Sudah Dikerjakan</span>
                           ) : item.hasEssayPending ? (
-                            <span className="text-amber-700 font-bold">
+                            <span className="text-amber-700 font-semibold">
                               Menunggu Koreksi Esai ({item.isPassed ? 'Sementara Tuntas' : 'Sementara'})
                             </span>
                           ) : item.isPassed ? (
-                            <span className="text-emerald-700 font-bold inline-flex items-center space-x-1">
+                            <span className="text-emerald-700 font-semibold inline-flex items-center gap-1">
                               <CheckCircle2 className="w-3.5 h-3.5" />
                               <span>Tuntas</span>
                             </span>
                           ) : (
-                            <span className="text-rose-700 font-bold">Belum Tuntas</span>
+                            <span className="text-rose-700 font-semibold">Belum Tuntas</span>
                           )}
                         </td>
                       </tr>
@@ -565,28 +723,21 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           </div>
         </div>
       ) : (
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         {/* Left Column: Schedule Selection & Token */}
-        <div className="lg:col-span-2 space-y-6">
-          <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
-              <h2 className="text-base font-bold text-slate-900 flex items-center space-x-2">
-                <Calendar className="w-5 h-5 text-blue-600" />
-                <span>Daftar Ujian Terjadwal {student?.classRoom ? `untuk ${student.classRoom}` : ''}</span>
+        <div className="lg:col-span-2 space-y-5">
+          <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 shadow-xs space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-blue-600" />
+                <span>Daftar Ujian Terjadwal {student?.classRoom ? `(${student.classRoom})` : ''}</span>
               </h2>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`text-[11px] px-2.5 py-0.5 rounded-full font-bold border ${
-                    liveConfig.useSessionSystem
-                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
-                  }`}
-                >
-                  {liveConfig.useSessionSystem
-                    ? '⚙ Sistem Sesi Aktif (Jadwal Manual)'
-                    : '⚡ Jadwal Otomatis (Sesi Tidak Berlaku)'}
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-500 font-medium">
+                  {liveConfig.useSessionSystem ? 'Sistem Sesi Aktif' : 'Jadwal Otomatis'}
                 </span>
-                <span className="text-xs text-slate-500 font-semibold">{schedules.length} Ujian Terdaftar</span>
+                <span className="text-slate-300">·</span>
+                <span className="text-slate-700 font-semibold tabular-nums">{schedules.length} Ujian</span>
               </div>
             </div>
 
@@ -595,7 +746,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 Tidak ada jadwal ujian untuk kelas Anda saat ini.
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="space-y-2.5">
                 {schedules.map(sch => {
                   const isSelected = selectedSchedule?.id === sch.id;
                   const isActive = sch.status === 'active';
@@ -609,44 +760,36 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                         }
                         setSelectedSchedule(sch);
                       }}
-                      className={`p-4 rounded-2xl border cursor-pointer transition-all ${
+                      className={`p-4 rounded-xl border cursor-pointer transition-colors ${
                         isSelected
-                          ? 'border-blue-500 bg-blue-50/60 shadow-sm ring-1 ring-blue-400'
-                          : 'border-slate-200 bg-white hover:border-slate-300'
+                          ? 'border-blue-600 bg-blue-50/40 ring-1 ring-blue-600'
+                          : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
                       }`}
                     >
-                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
-                        <div className="space-y-1.5 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
+                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                        <div className="space-y-1 flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-semibold text-blue-700">
                               {sch.subjectName}
                             </span>
                             {sch.gradeLevel && (
-                              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800">
-                                🎓 {sch.gradeLevel}
-                              </span>
+                              <>
+                                <span className="text-slate-300">·</span>
+                                <span className="font-medium text-slate-500">
+                                  {sch.gradeLevel}
+                                </span>
+                              </>
                             )}
-                            <span
-                              className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
-                                isActive
-                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                  : sch.status === 'finished'
-                                  ? 'bg-slate-100 text-slate-600 border border-slate-200'
-                                  : 'bg-amber-100 text-amber-800 border border-amber-300'
-                              }`}
-                            >
-                              {isActive ? '● AKTIF (Bisa Dikerjakan)' : sch.status === 'finished' ? 'Selesai' : '⏳ Menunggu Waktu Mulai'}
-                            </span>
                           </div>
 
-                          <h3 className="font-bold text-slate-900 text-sm">
+                          <h3 className="font-bold text-slate-900 text-sm leading-snug">
                             {sch.title}
                           </h3>
 
                           {/* Target Classes */}
-                          <div className="text-[11px] text-slate-600 flex items-center space-x-1">
-                            <span className="font-bold text-slate-700">🎯 Sasaran Rombel:</span>
-                            <span className="text-slate-600">
+                          <div className="text-[11px] text-slate-500">
+                            Sasaran:{' '}
+                            <span className="text-slate-700 font-medium">
                               {sch.targetClasses && sch.targetClasses.length > 0 ? sch.targetClasses.join(', ') : 'Semua Kelas'}
                             </span>
                           </div>
@@ -664,48 +807,52 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                             const displayEnd = matchedSessionCfg?.endTime || sch.endTime || '09:30';
 
                             return (
-                              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 pt-1">
-                                <span className="flex items-center space-x-1 font-semibold text-slate-700">
+                              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600 pt-1 tabular-nums">
+                                <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
                                   <Clock className="w-3.5 h-3.5 text-blue-600" />
-                                  <span>{displayStart} - {displayEnd} WIB</span>
+                                  <span>{displayStart} – {displayEnd} WIB</span>
                                 </span>
-                                <span>• Tanggal: <b>{sch.date}</b></span>
-                                <span>• Durasi: <b>{sch.durationMinutes} Menit</b></span>
-                                <span>• KKM: <b>{sch.kkm}</b></span>
-                                {useSession ? (
-                                  <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold text-[10px]">
-                                    {effectiveShift || 'Sesi 1'}
-                                  </span>
-                                ) : (
-                                  <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 font-semibold text-[10px]">
-                                    Jadwal Sesi Tidak Berlaku
-                                  </span>
+                                <span className="text-slate-300">·</span>
+                                <span>{sch.date}</span>
+                                <span className="text-slate-300">·</span>
+                                <span>{sch.durationMinutes} Menit</span>
+                                <span className="text-slate-300">·</span>
+                                <span>KKM {sch.kkm}</span>
+                                {useSession && (
+                                  <>
+                                    <span className="text-slate-300">·</span>
+                                    <span className="font-semibold text-blue-700">
+                                      {effectiveShift || 'Sesi 1'}
+                                    </span>
+                                  </>
                                 )}
                               </div>
                             );
                           })()}
                         </div>
 
-                        <div className="text-left sm:text-right flex sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-1">
+                        {/* Quiet single typographic status indicator */}
+                        <div className="text-left sm:text-right shrink-0">
                           <span
-                            className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                            className={`text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 ${
                               isActive
-                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                ? 'text-emerald-700'
                                 : sch.status === 'finished'
-                                ? 'bg-slate-100 text-slate-600 border-slate-200'
-                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                                ? 'text-slate-500'
+                                : 'text-amber-700'
                             }`}
                           >
-                            {isActive
-                              ? '🔑 Input Token Diperlukan'
-                              : sch.status === 'finished'
-                              ? '🔒 Ujian Ditutup'
-                              : '🔒 Token Belum Rilis'}
-                          </span>
-                          <span className="text-[10px] text-slate-500">
-                            {!liveConfig.useSessionSystem || sch.autoScheduleMode
-                              ? '⚡ Otomatis Waktu'
-                              : '⚙ Manual (Sistem Sesi)'}
+                            {isActive ? (
+                              <>
+                                <KeyRound className="w-3.5 h-3.5" />
+                                <span>Aktif · Perlu Token</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="w-3.5 h-3.5" />
+                                <span>{sch.status === 'finished' ? 'Selesai' : 'Menunggu Jadwal'}</span>
+                              </>
+                            )}
                           </span>
                         </div>
                       </div>
@@ -717,93 +864,98 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           </div>
 
           {/* Token Input & Submission Box */}
-          <div className="bg-white rounded-2xl p-6 border-2 border-slate-300 shadow-sm space-y-4">
-            <h3 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
+          <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200 shadow-xs space-y-4">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
               <KeyRound className="w-4 h-4 text-amber-500" />
-              <span>Verifikasi Token & Mulai Sesi Ujian</span>
+              <span>Verifikasi Token &amp; Mulai Ujian</span>
             </h3>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-800 mb-1">
-                Input Ulang Token Ujian (Minta Token Terbaru ke Pengawas Ruangan)
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                Token Ujian Aktif (dari Pengawas Ruangan)
               </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  autoComplete="off"
-                  disabled={!selectedSchedule || selectedSchedule.status !== 'active'}
-                  value={tokenInput}
-                  onChange={e => {
-                    setTokenInput(e.target.value.toUpperCase());
-                    if (errorMsg) setErrorMsg('');
-                  }}
-                  placeholder={
-                    selectedSchedule?.status === 'active'
-                      ? 'Masukkan token aktif dari Pengawas/Admin'
-                      : 'Menunggu jadwal ujian berstatus AKTIF...'
-                  }
-                  maxLength={12}
-                  className="w-full px-4 py-3 rounded-xl border-2 border-slate-300 bg-white text-slate-900 font-mono font-bold tracking-widest text-lg uppercase focus:ring-2 focus:ring-blue-500 focus:border-blue-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
-                />
-              </div>
-              <p className="text-[11px] text-slate-600 mt-1 font-medium">
-                Token berubah otomatis secara berkala ({liveConfig.tokenAutoRotate !== false ? `setiap ${liveConfig.tokenRefreshIntervalMinutes || 15} menit` : 'sesuai rilis pengawas'}). Peserta wajib menginput ulang token aktif setiap hendak mengerjakan soal.
+              <input
+                type="text"
+                autoComplete="off"
+                disabled={!selectedSchedule || selectedSchedule.status !== 'active'}
+                value={tokenInput}
+                onChange={e => {
+                  setTokenInput(e.target.value.toUpperCase());
+                  if (errorMsg) setErrorMsg('');
+                }}
+                placeholder={
+                  selectedSchedule?.status === 'active'
+                    ? 'Masukkan token aktif'
+                    : 'Menunggu jadwal ujian berstatus AKTIF...'
+                }
+                maxLength={12}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono font-bold tracking-widest text-base sm:text-lg uppercase focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed transition-colors"
+              />
+              <p className="text-[11px] text-slate-500 mt-1.5">
+                Token diperbarui berkala ({liveConfig.tokenAutoRotate !== false ? `setiap ${liveConfig.tokenRefreshIntervalMinutes || 15} menit` : 'sesuai rilis pengawas'}).
               </p>
             </div>
 
             {/* Anti-cheat agreement */}
-            <div className="p-3.5 bg-amber-50/90 border-2 border-amber-300 rounded-xl text-xs space-y-2">
-              <label className="flex items-start space-x-2.5 cursor-pointer">
+            <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded-xl text-xs">
+              <label className="flex items-start gap-2.5 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={agreedTerms}
                   onChange={e => setAgreedTerms(e.target.checked)}
-                  className="mt-0.5 rounded border-amber-400 text-blue-600 focus:ring-blue-500"
+                  className="mt-0.5 rounded border-amber-400 text-blue-600 focus:ring-blue-500 w-4 h-4 shrink-0"
                 />
-                <span className="text-amber-950 leading-relaxed font-semibold">
-                  Saya berjanji mengerjakan ujian ini secara jujur dan mandiri. Saya memahami bahwa sistem dilengkapi penguncian layar, deteksi beralih aplikasi, dan AI proctoring yang akan mencatat setiap pelanggaran.
+                <span className="text-amber-950 leading-relaxed font-medium">
+                  Saya berjanji mengerjakan ujian secara jujur dan mandiri serta memahami sistem dilengkapi penguncian layar dan deteksi perpindahan aplikasi.
                 </span>
               </label>
             </div>
 
             {errorMsg && (
-              <div className="p-3 bg-rose-50 border-2 border-rose-300 text-rose-900 rounded-xl text-xs flex items-center space-x-2 font-medium">
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center gap-2 font-medium">
                 <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
                 <span>{errorMsg}</span>
               </div>
             )}
 
             {selectedSchedule && selectedSchedule.status !== 'active' && (
-              <div className="p-3 bg-amber-50 text-amber-950 text-xs rounded-xl border-2 border-amber-300 font-medium">
-                {!liveConfig.useSessionSystem || selectedSchedule.autoScheduleMode ? (
+              <div className="p-3 bg-slate-50 text-slate-700 text-xs rounded-xl border border-slate-200">
+                {selectedSchedule.status === 'finished' ? (
                   <>
-                    ⏳ Jadwal Otomatis: Ujian ini dijadwalkan pada <b>{selectedSchedule.date}</b> ({selectedSchedule.startTime} - {selectedSchedule.endTime} WIB). Sesi dan token akan otomatis aktif saat waktu mulai tiba.
+                    Waktu pelaksanaan ujian <strong>{selectedSchedule.date}</strong> ({selectedSchedule.startTime} – {selectedSchedule.endTime} WIB) telah berakhir.
+                  </>
+                ) : !liveConfig.useSessionSystem || selectedSchedule.autoScheduleMode !== false ? (
+                  <>
+                    Jadwal otomatis dimulai pada <strong>{selectedSchedule.date}</strong> ({selectedSchedule.startTime} – {selectedSchedule.endTime} WIB) tanpa menunggu Admin.
                   </>
                 ) : (
                   <>
-                    ⏳ Sistem Sesi Aktif (Jadwal Manual): Ujian ini berstatus <b>{selectedSchedule.status.toUpperCase()}</b> dan menunggu diaktifkan secara manual oleh Admin/Pengawas ({student?.sessionShift || selectedSchedule.sessionShift || 'Sesi 1'}).
+                    Mode Manual ({student?.sessionShift || selectedSchedule.sessionShift || 'Sesi 1'}): menunggu aktivasi dari Pengawas Ruangan atau Admin.
                   </>
                 )}
               </div>
             )}
 
             <button
+              type="button"
               onClick={handleStartExam}
               disabled={loading || !selectedSchedule || selectedSchedule.status !== 'active'}
-              className="w-full py-3.5 px-6 rounded-xl font-bold text-white bg-blue-600 hover:bg-blue-700 active:scale-[0.99] transition shadow-lg shadow-blue-500/25 flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              className="w-full min-h-[48px] py-3 px-6 rounded-xl font-semibold text-sm text-white bg-blue-600 hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
               {loading ? (
                 <span>Menghubungkan Sesi Ujian...</span>
               ) : selectedSchedule && selectedSchedule.status !== 'active' ? (
                 <span>
-                  {!liveConfig.useSessionSystem || selectedSchedule.autoScheduleMode
-                    ? `MENUNGGU JADWAL AKTIF (${selectedSchedule.startTime || '07:30'} WIB)`
-                    : 'MENUNGGU AKTIVASI MANUAL PENGAWAS'}
+                  {selectedSchedule.status === 'finished'
+                    ? 'Waktu Ujian Telah Berakhir'
+                    : !liveConfig.useSessionSystem || selectedSchedule.autoScheduleMode !== false
+                    ? `Menunggu Jadwal (${selectedSchedule.startTime || '07:30'} WIB)`
+                    : 'Menunggu Aktivasi Pengawas'}
                 </span>
               ) : (
                 <>
-                  <Play className="w-5 h-5 fill-current" />
-                  <span>MULAI UJIAN</span>
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>Mulai Ujian</span>
                 </>
               )}
             </button>
@@ -811,71 +963,71 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         </div>
 
         {/* Right Column: Anti-Cheat & Device Pre-Check */}
-        <div className="space-y-6">
-          <div className="bg-white rounded-2xl p-6 border-2 border-slate-300 shadow-sm space-y-4">
-            <h3 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
+        <div className="space-y-5">
+          <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-3">
+            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-emerald-600" />
-              <span>Pemeriksaan Sistem Anti-Curang</span>
+              <span>Pemeriksaan Sistem</span>
             </h3>
 
-            <div className="space-y-3 text-xs">
-              <div className="flex items-center justify-between p-3 rounded-xl bg-white border-2 border-slate-200">
-                <div className="flex items-center space-x-2 text-slate-800 font-semibold">
+            <div className="divide-y divide-slate-100 text-xs">
+              <div className="flex items-center justify-between py-2.5">
+                <div className="flex items-center gap-2 text-slate-700 font-medium">
                   <Monitor className="w-4 h-4 text-blue-600" />
-                  <span>Kunci Layar Penuh (Fullscreen Lock)</span>
+                  <span>Layar Penuh</span>
                 </div>
-                <span className="text-emerald-700 font-bold flex items-center space-x-1">
+                <span className="text-emerald-700 font-semibold flex items-center gap-1">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Wajib</span>
+                  <span>Aktif</span>
                 </span>
               </div>
 
-              <div className="flex items-center justify-between p-3 rounded-xl bg-white border-2 border-slate-200">
-                <div className="flex items-center space-x-2 text-slate-800 font-semibold">
-                  <ShieldAlert className="w-4 h-4 text-indigo-600" />
-                  <span>Batas Toleransi Keluar Layar</span>
+              <div className="flex items-center justify-between py-2.5">
+                <div className="flex items-center gap-2 text-slate-700 font-medium">
+                  <ShieldAlert className="w-4 h-4 text-slate-500" />
+                  <span>Batas Toleransi</span>
                 </div>
-                <span className="font-mono font-bold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-300">
-                  Maks. {config.maxViolations}x Peringatan
+                <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                  Maks. {config.maxViolations}x
                 </span>
               </div>
 
-              <div className="flex items-center justify-between p-3 rounded-xl bg-white border-2 border-slate-200">
-                <div className="flex items-center space-x-2 text-slate-800 font-semibold">
-                  <Camera className="w-4 h-4 text-purple-600" />
-                  <span>Pengawasan AI Proctoring</span>
+              <div className="flex items-center justify-between py-2.5">
+                <div className="flex items-center gap-2 text-slate-700 font-medium">
+                  <Camera className="w-4 h-4 text-slate-500" />
+                  <span>Kamera Pengawas</span>
                 </div>
-                <span className="text-purple-700 font-bold bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
-                  {config.aiProctoringEnabled ? 'Aktif (Ringan)' : 'Nonaktif'}
+                <span className="font-semibold text-slate-700">
+                  {config.aiProctoringEnabled ? 'Aktif' : 'Nonaktif'}
                 </span>
               </div>
             </div>
 
             {/* Optional Camera Self-Check */}
             {config.aiProctoringEnabled && (
-              <div className="pt-3 border-t-2 border-slate-200">
+              <div className="pt-3 border-t border-slate-100">
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-bold text-slate-800">
-                    Uji Kamera Pengawas:
+                  <span className="text-xs font-semibold text-slate-700">
+                    Uji Kamera:
                   </span>
                   {!cameraReady ? (
                     <button
                       type="button"
                       onClick={initCameraTest}
-                      className="text-xs text-blue-600 hover:text-blue-800 font-bold underline cursor-pointer"
+                      className="text-xs text-blue-600 hover:text-blue-700 font-semibold hover:underline cursor-pointer"
                     >
                       Nyalakan Kamera
                     </button>
                   ) : (
-                    <span className="text-xs text-emerald-700 font-bold flex items-center space-x-1">
+                    <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Siap Digunakan</span>
+                      <span>Siap</span>
                     </span>
                   )}
                 </div>
 
                 {cameraReady && (
-                  <div className="relative rounded-xl overflow-hidden aspect-video bg-black border-2 border-slate-300">
+                  <div className="relative rounded-xl overflow-hidden aspect-video bg-slate-900 border border-slate-200">
                     <video
                       autoPlay
                       playsInline
@@ -885,25 +1037,22 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       }}
                       className="w-full h-full object-cover transform -scale-x-100"
                     />
-                    <div className="absolute bottom-2 left-2 bg-black/80 backdrop-blur-sm text-[10px] text-emerald-400 font-mono px-2 py-0.5 rounded border border-emerald-500/30">
-                      ● AI PROCTOR STANDBY
-                    </div>
                   </div>
                 )}
               </div>
             )}
           </div>
 
-          {/* Tips for low-spec devices */}
-          <div className="bg-white rounded-2xl p-5 border-2 border-slate-300 shadow-sm text-xs text-slate-800 space-y-2">
-            <div className="font-bold text-slate-900 text-xs pb-1.5 border-b border-slate-200 flex items-center space-x-1.5">
-              <span>📌 Catatan untuk Peserta:</span>
+          {/* Tips */}
+          <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs text-xs text-slate-700 space-y-2">
+            <div className="font-bold text-slate-900 text-xs pb-1.5 border-b border-slate-100">
+              Catatan Peserta
             </div>
-            <ul className="list-disc list-inside space-y-1.5 text-[11px] leading-relaxed text-slate-700 font-medium">
+            <ul className="list-disc list-inside space-y-1.5 text-[11px] leading-relaxed text-slate-600">
               <li>Jangan menekan tombol Home, ganti tab, atau membuka aplikasi lain.</li>
-              <li>Jangan split-screen atau floating window di ponsel.</li>
-              <li>Jika layar terkunci, segera angkat tangan agar pengawas mereset akun Anda.</li>
-              <li>Waktu ujian dihitung dari server pusat sehingga aman dari manipulasi jam perangkat.</li>
+              <li>Hindari split-screen atau jendela melayang selama ujian berlangsung.</li>
+              <li>Jika layar terkunci, lapor pengawas ruang agar akses dibuka kembali.</li>
+              <li>Waktu ujian sinkron otomatis dengan server pusat.</li>
             </ul>
           </div>
         </div>

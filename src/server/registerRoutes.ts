@@ -1,24 +1,146 @@
 import fs from 'fs';
 import path from 'path';
-import { Router, Request, Response } from 'express';
+import { fileURLToPath } from 'url';
+import { Router } from 'express';
+import type { Request, Response } from 'express';
 import type { GoogleGenAI } from '@google/genai';
 import { dbInstance } from './db.ts';
-import { Student, Teacher, Question, ExamSchedule, QuestionType, CognitiveLevel, BroadcastMessage } from '../types/cbt.ts';
+import type { Student, Teacher, Question, ExamSchedule, QuestionType, CognitiveLevel, BroadcastMessage } from '../types/cbt.ts';
 import { DEFAULT_DINAS_LOGO, DEFAULT_SCHOOL_LOGO } from '../utils/defaultLogos.ts';
 
-function readFirebaseApiKey(): string | null {
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-      if (parsed?.apiKey && typeof parsed.apiKey === 'string') {
-        return parsed.apiKey;
+const ROUTES_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function readFirebaseServerConfig(): {
+  apiKey: string | null;
+  projectId: string | null;
+  firestoreDatabaseId: string;
+} {
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(ROUTES_DIR, '../../firebase-applet-config.json'),
+  ];
+  for (const cfgPath of candidates) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+        if (parsed?.apiKey && parsed?.projectId) {
+          return {
+            apiKey: String(parsed.apiKey),
+            projectId: String(parsed.projectId),
+            firestoreDatabaseId: String(parsed.firestoreDatabaseId || '(default)'),
+          };
+        }
       }
+    } catch {
+      // Ignore read error
+    }
+  }
+  return {
+    apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || null,
+    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || null,
+    firestoreDatabaseId:
+      process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)',
+  };
+}
+
+function readFirebaseApiKey(): string | null {
+  return readFirebaseServerConfig().apiKey;
+}
+
+function decodeFirestoreField(field: any): any {
+  if (!field || typeof field !== 'object') return undefined;
+  if ('stringValue' in field) return field.stringValue;
+  if ('booleanValue' in field) return field.booleanValue;
+  if ('integerValue' in field) return Number(field.integerValue);
+  if ('doubleValue' in field) return Number(field.doubleValue);
+  if ('nullValue' in field) return null;
+  if ('arrayValue' in field) {
+    return Array.isArray(field.arrayValue?.values)
+      ? field.arrayValue.values.map(decodeFirestoreField)
+      : [];
+  }
+  if ('mapValue' in field) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(field.mapValue?.fields || {})) {
+      out[k] = decodeFirestoreField(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function decodeFirestoreDocument(docJson: any): Record<string, any> | null {
+  if (!docJson?.fields || typeof docJson.fields !== 'object') return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(docJson.fields)) {
+    out[k] = decodeFirestoreField(v);
+  }
+  return out;
+}
+
+async function fetchFirestoreStaffAccessWithToken(
+  verifiedEmail: string,
+  idToken: string
+): Promise<{
+  staffAccess?: any;
+  teacher?: any;
+  proctor?: any;
+}> {
+  const fbCfg = readFirebaseServerConfig();
+  if (!fbCfg.projectId) return {};
+  const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    fbCfg.projectId
+  )}/databases/${encodeURIComponent(fbCfg.firestoreDatabaseId)}/documents`;
+  const headers = {
+    Authorization: `Bearer ${idToken}`,
+    'Content-Type': 'application/json',
+  };
+  const accessId = verifiedEmail.replace(/[^a-z0-9_-]/g, '_').slice(0, 128);
+  const result: { staffAccess?: any; teacher?: any; proctor?: any } = {};
+
+  try {
+    const saRes = await fetch(`${baseDocUrl}/staff_access/${encodeURIComponent(accessId)}`, { headers });
+    if (saRes.ok) {
+      result.staffAccess = decodeFirestoreDocument(await saRes.json());
     }
   } catch {
-    // Ignore read error
+    // Ignore transient REST error
   }
-  return null;
+
+  for (const colName of ['teachers', 'proctors'] as const) {
+    try {
+      const qRes = await fetch(`${baseDocUrl}:runQuery`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: colName }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'email' },
+                op: 'EQUAL',
+                value: { stringValue: verifiedEmail },
+              },
+            },
+            limit: 1,
+          },
+        }),
+      });
+      if (qRes.ok) {
+        const rows: any[] = await qRes.json();
+        const firstDoc = Array.isArray(rows) ? rows.find(r => r?.document)?.document : null;
+        const decoded = decodeFirestoreDocument(firstDoc);
+        if (decoded) {
+          if (colName === 'teachers') result.teacher = decoded;
+          else result.proctor = decoded;
+        }
+      }
+    } catch {
+      // Ignore transient REST error
+    }
+  }
+
+  return result;
 }
 
 let cachedGeminiClient: GoogleGenAI | null | undefined = undefined;
@@ -43,6 +165,33 @@ export function getHealthStats() {
 }
 
 export function registerApiRoutes(router: Router) {
+  const requireAdminAuth = (req: Request, res: Response) => {
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    if (!bearerToken) {
+      res.status(401).json({
+        error: 'Autentikasi Administrator diperlukan. Silakan masuk ulang sebagai Admin.',
+      });
+      return null;
+    }
+    const verified = dbInstance.verifyStaffAuthToken(bearerToken);
+    if (!verified) {
+      res.status(401).json({
+        error: 'Sesi Administrator tidak valid atau telah kedaluwarsa. Silakan login ulang sebagai Admin.',
+      });
+      return null;
+    }
+    if (verified.role !== 'admin') {
+      res.status(403).json({
+        error: 'Akses ditolak. Hanya Administrator CBT yang diizinkan menyelesaikan paksa atau mereset pengerjaan ujian.',
+      });
+      return null;
+    }
+    return verified;
+  };
+
   // ==========================================
   // API ROUTES
   // ==========================================
@@ -53,12 +202,12 @@ export function registerApiRoutes(router: Router) {
     const now = Date.now();
 
     if (sessionId) {
-      const session = dbInstance.getSessionById(sessionId);
+      const session = dbInstance.touchSessionHeartbeat(sessionId);
       if (session) {
         // Trigger schedule time synchronization first so schedule status/times are fresh
         dbInstance.getScheduleById(session.scheduleId);
         const lockState = dbInstance.getSessionFinishLockState(session, now);
-        const remainingSeconds = lockState.durationRemainingSeconds;
+        const remainingSeconds = session.status === 'SUBMITTED' ? 0 : lockState.durationRemainingSeconds;
         const isExpired = session.status === 'SUBMITTED' || session.status === 'DISQUALIFIED' || remainingSeconds <= 0;
 
         // Keep server record updated with latest calculated remaining seconds
@@ -78,6 +227,29 @@ export function registerApiRoutes(router: Router) {
           scheduleRemainingSeconds: lockState.scheduleRemainingSeconds,
           canFinish: lockState.canFinish,
           finishUnlockRemainingSeconds: lockState.finishUnlockRemainingSeconds,
+          ...(session.status === 'SUBMITTED'
+            ? {
+                score: session.score,
+                totalPoints: session.totalPoints,
+                gradePercentage: session.gradePercentage,
+                finishedAt: session.finishedAt,
+              }
+            : {}),
+        });
+      }
+
+      const resetInfo = dbInstance.getResetSessionInfo(sessionId);
+      if (resetInfo || sessionId.startsWith('sess-')) {
+        return res.json({
+          serverTime: now,
+          iso: new Date(now).toISOString(),
+          sessionId,
+          sessionNotFound: true,
+          isReset: true,
+          resetBy: resetInfo?.resetBy || 'Administrator CBT',
+          resetReason:
+            resetInfo?.reason ||
+            'Sesi ujian Anda telah direset mulai dari awal oleh Administrator CBT.',
         });
       }
     }
@@ -85,6 +257,86 @@ export function registerApiRoutes(router: Router) {
     res.json({
       serverTime: now,
       iso: new Date(now).toISOString(),
+    });
+  });
+
+  // 1a. Real-Time Server-Sent Events Stream (Full Online Live Monitoring, Remote Unlock, Schedule & Broadcast Push)
+  router.get('/api/realtime/stream', (req: Request, res: Response) => {
+    const filterScheduleId = String(req.query.scheduleId || '').trim();
+    const filterSessionId = String(req.query.sessionId || '').trim();
+    const filterRoomName = String(req.query.roomName || '').trim();
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    const sendEvent = (payload: Record<string, any>) => {
+      try {
+        res.write(`event: cbt\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        // Client connection already closed
+      }
+    };
+
+    const revState = dbInstance.getMutationRevisionState();
+    sendEvent({
+      type: 'connected',
+      scope: 'all',
+      revision: revState.revision,
+      serverTime: Date.now(),
+    });
+
+    const unsubscribe = dbInstance.subscribeRealtimeEvents(evt => {
+      const isSessionEvt =
+        evt.type === 'session_update' ||
+        evt.type === 'session_unlocked' ||
+        evt.type === 'session_reset';
+
+      if (filterSessionId && evt.sessionId && evt.sessionId !== filterSessionId) {
+        if (isSessionEvt) {
+          return;
+        }
+      }
+      if (filterScheduleId && filterScheduleId !== 'ALL' && evt.scheduleId && evt.scheduleId !== filterScheduleId) {
+        if (isSessionEvt) {
+          return;
+        }
+      }
+      if (
+        filterRoomName &&
+        filterRoomName !== 'Semua Ruangan' &&
+        filterRoomName !== 'ALL' &&
+        evt.roomName &&
+        evt.roomName !== 'Semua Ruangan' &&
+        evt.roomName !== filterRoomName
+      ) {
+        if (isSessionEvt || evt.type === 'broadcast_new') {
+          return;
+        }
+      }
+      sendEvent(evt);
+    });
+
+    const keepAliveTimer = setInterval(() => {
+      try {
+        res.write(`: ping ${Date.now()}\n\n`);
+      } catch {
+        // Ignore broken pipe
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepAliveTimer);
+      unsubscribe();
+      try {
+        res.end();
+      } catch {
+        // Ignore
+      }
     });
   });
 
@@ -184,6 +436,7 @@ export function registerApiRoutes(router: Router) {
         success: true,
         role: 'guru',
         allowedRoles: isPanitia ? ['guru', 'panitia', 'pengawas'] : ['guru'],
+        token: dbInstance.issueStaffAuthToken('guru', matched.id, matched.email || matched.nip),
         user: { ...safeTeacher, isPanitia },
       });
     }
@@ -212,6 +465,7 @@ export function registerApiRoutes(router: Router) {
         success: true,
         role: 'pengawas',
         allowedRoles: ['pengawas'],
+        token: dbInstance.issueStaffAuthToken('pengawas', matched.id, matched.email || matched.code),
         user: safeProctor,
       });
     }
@@ -228,6 +482,7 @@ export function registerApiRoutes(router: Router) {
         success: true,
         role: 'admin',
         allowedRoles: ['admin', 'guru', 'pengawas'],
+        token: dbInstance.issueStaffAuthToken('admin', result.user.id, result.user.email || result.user.username),
         user: result.user,
       });
     }
@@ -283,14 +538,23 @@ export function registerApiRoutes(router: Router) {
 
       if (role === 'admin') {
         if (!adminEmails.has(verifiedEmail)) {
-          return res.status(403).json({
-            error: `Email ${verifiedEmail} tidak terdaftar sebagai Administrator CBT.`,
-          });
+          const remote = await fetchFirestoreStaffAccessWithToken(verifiedEmail, idToken);
+          const sa = remote.staffAccess;
+          const isCloudAdmin =
+            sa &&
+            sa.status === 'Aktif' &&
+            (sa.role === 'admin' || (Array.isArray(sa.roles) && sa.roles.includes('admin')));
+          if (!isCloudAdmin) {
+            return res.status(403).json({
+              error: `Email ${verifiedEmail} tidak terdaftar sebagai Administrator CBT.`,
+            });
+          }
         }
         return res.json({
           success: true,
           role: 'admin',
           allowedRoles: ['admin', 'guru', 'pengawas'],
+          token: dbInstance.issueStaffAuthToken('admin', 'adm-1', verifiedEmail),
           user: {
             id: 'adm-1',
             name: gUser.displayName || adminSummary.displayName || 'Administrator CBT',
@@ -303,7 +567,30 @@ export function registerApiRoutes(router: Router) {
 
       if (role === 'guru') {
         const teachers = dbInstance.getTeachers();
-        const matched = teachers.find(t => (t.email || '').trim().toLowerCase() === verifiedEmail);
+        let matched = teachers.find(t => (t.email || '').trim().toLowerCase() === verifiedEmail);
+        if (!matched) {
+          const remote = await fetchFirestoreStaffAccessWithToken(verifiedEmail, idToken);
+          const sa = remote.staffAccess;
+          const saHasGuru =
+            sa &&
+            sa.status === 'Aktif' &&
+            (sa.role === 'guru' ||
+              sa.role === 'panitia' ||
+              (Array.isArray(sa.roles) && (sa.roles.includes('guru') || sa.roles.includes('panitia'))));
+          if (remote.teacher) {
+            matched = remote.teacher as Teacher;
+          } else if (saHasGuru) {
+            matched = {
+              id: sa.staffId || `tch_${verifiedEmail.replace(/[^a-z0-9]/g, '_')}`,
+              nip: '-',
+              name: sa.name || gUser.displayName || verifiedEmail,
+              subject: 'Umum',
+              email: verifiedEmail,
+              status: 'Aktif',
+              isPanitia: sa.role === 'panitia' || (Array.isArray(sa.roles) && sa.roles.includes('panitia')),
+            };
+          }
+        }
         if (!matched) {
           if (adminEmails.has(verifiedEmail)) {
             return res.status(403).json({
@@ -323,6 +610,7 @@ export function registerApiRoutes(router: Router) {
           success: true,
           role: 'guru',
           allowedRoles: isPanitia ? ['guru', 'panitia', 'pengawas'] : ['guru'],
+          token: dbInstance.issueStaffAuthToken('guru', matched.id, verifiedEmail),
           user: { ...safeTeacher, isPanitia },
         });
       }
@@ -330,13 +618,36 @@ export function registerApiRoutes(router: Router) {
       if (role === 'pengawas') {
         const proctors = dbInstance.getProctors();
         const teachers = dbInstance.getTeachers();
-        const matched =
+        let matched =
           proctors.find(p => (p.email || '').trim().toLowerCase() === verifiedEmail) ||
           proctors.find(p => {
             if (!p.nip) return false;
             const tch = teachers.find(t => t.nip === p.nip);
             return Boolean(tch && (tch.email || '').trim().toLowerCase() === verifiedEmail);
           });
+
+        if (!matched) {
+          const remote = await fetchFirestoreStaffAccessWithToken(verifiedEmail, idToken);
+          const sa = remote.staffAccess;
+          const saHasProctor =
+            sa &&
+            sa.status === 'Aktif' &&
+            (sa.role === 'pengawas' ||
+              sa.role === 'panitia' ||
+              (Array.isArray(sa.roles) && (sa.roles.includes('pengawas') || sa.roles.includes('panitia'))));
+          if (remote.proctor) {
+            matched = remote.proctor as any;
+          } else if (saHasProctor) {
+            matched = {
+              id: sa.staffId || `prc_${verifiedEmail.replace(/[^a-z0-9]/g, '_')}`,
+              name: sa.name || gUser.displayName || verifiedEmail,
+              roomName: 'Semua Ruangan',
+              code: 'PANITIA',
+              email: verifiedEmail,
+              status: 'Bertugas',
+            };
+          }
+        }
 
         if (!matched) {
           if (adminEmails.has(verifiedEmail)) {
@@ -354,6 +665,7 @@ export function registerApiRoutes(router: Router) {
           success: true,
           role: 'pengawas',
           allowedRoles: ['pengawas'],
+          token: dbInstance.issueStaffAuthToken('pengawas', matched.id, verifiedEmail),
           user: safeProctor,
         });
       }
@@ -1441,7 +1753,6 @@ export function registerApiRoutes(router: Router) {
         const todayStr = new Date().toISOString().slice(0, 10);
         const generatedToken = Math.random().toString(36).substring(2, 8).toUpperCase();
 
-        const sysConfig = dbInstance.getConfig();
         createdSchedule = {
           id: `sch-${Date.now()}`,
           title: packageInfo.title || `Paket Ujian ${subName} (${gLevel})`,
@@ -1456,7 +1767,7 @@ export function registerApiRoutes(router: Router) {
           date: packageInfo.date || todayStr,
           startTime: packageInfo.startTime || '07:30',
           endTime: packageInfo.endTime || '16:00',
-          autoScheduleMode: !Boolean(sysConfig?.useSessionSystem),
+          autoScheduleMode: typeof packageInfo.autoScheduleMode === 'boolean' ? packageInfo.autoScheduleMode : true,
           durationMinutes: Number(packageInfo.durationMinutes) || 90,
           lateToleranceMinutes: 15,
           questionIds: createdQuestions.map(q => q.id),
@@ -1482,32 +1793,27 @@ export function registerApiRoutes(router: Router) {
     }
   });
 
-  // 7. Exam Schedules
+  // 7. Exam Schedules (Always evaluated against authoritative school timezone set by Admin)
   router.get('/api/schedules', (req: Request, res: Response) => {
+    const allowOverride = req.query?.adminOverride === '1';
     const rawTz = req.query?.tzOffset;
-    const tzOffset = rawTz !== undefined ? Number(rawTz) : undefined;
+    const tzOffset = allowOverride && rawTz !== undefined ? Number(rawTz) : undefined;
     res.json(dbInstance.getSchedules(Number.isFinite(tzOffset) ? tzOffset : undefined));
   });
 
   router.post('/api/schedules', (req: Request, res: Response) => {
-    const sysConfig = dbInstance.getConfig();
-    const isManualBySession = Boolean(sysConfig?.useSessionSystem);
     const hasExplicitAutoMode = typeof req.body?.autoScheduleMode === 'boolean';
     const sch = {
       ...req.body,
       id: `sch-${Date.now()}`,
-      autoScheduleMode: hasExplicitAutoMode ? Boolean(req.body.autoScheduleMode) : !isManualBySession,
+      autoScheduleMode: hasExplicitAutoMode ? Boolean(req.body.autoScheduleMode) : true,
     };
     const created = dbInstance.addSchedule(sch);
     res.json(created);
   });
 
   router.put('/api/schedules/:id', (req: Request, res: Response) => {
-    const sysConfig = dbInstance.getConfig();
     const patch = { ...req.body };
-    if (typeof patch.autoScheduleMode !== 'boolean' && sysConfig?.useSessionSystem !== undefined) {
-      patch.autoScheduleMode = !sysConfig.useSessionSystem;
-    }
     const updated = dbInstance.updateSchedule(req.params.id, patch);
     if (!updated) return res.status(404).json({ error: 'Jadwal tidak ditemukan' });
     res.json(updated);
@@ -1520,19 +1826,21 @@ export function registerApiRoutes(router: Router) {
 
   // 8. Exam Session & Anti-Cheat Flow
   router.post('/api/exam/start', (req: Request, res: Response) => {
-    const { studentId, scheduleId, token } = req.body;
+    const { studentId, scheduleId, token } = req.body || {};
     const schedule = dbInstance.getScheduleById(scheduleId);
     if (!schedule) {
       return res.status(404).json({ error: 'Jadwal ujian tidak ditemukan' });
     }
 
-    if (schedule.status !== 'active') {
-      return res.status(403).json({
-        error:
-          schedule.status === 'finished'
-            ? 'Jadwal ujian ini sudah berakhir / ditutup.'
-            : 'Jadwal ujian belum aktif. Tunggu hingga waktu mulai atau aktivasi oleh pengawas.',
-      });
+    const student = dbInstance.getStudentById(studentId);
+    if (!student) {
+      return res.status(404).json({ error: 'Data siswa tidak ditemukan dalam database sekolah' });
+    }
+
+    const existingSession = dbInstance.getStudentActiveSession(student.id, schedule.id);
+    const accessCheck = dbInstance.validateStudentExamAccess(student, schedule, existingSession);
+    if (!accessCheck.allowed) {
+      return res.status(accessCheck.statusCode).json({ error: accessCheck.error });
     }
 
     // Strict Token Verification (wajib input token aktif terbaru)
@@ -1542,16 +1850,6 @@ export function registerApiRoutes(router: Router) {
       return res.status(403).json({
         error: 'Token ujian tidak valid atau sudah berubah! Silakan input ulang token terbaru dari Pengawas/Admin.',
       });
-    }
-
-    const student = dbInstance.getStudentById(studentId);
-    if (!student) {
-      return res.status(404).json({ error: 'Data siswa tidak ditemukan' });
-    }
-
-    // Session wave / shift verification if specified
-    if (schedule.sessionShift && student.sessionShift && schedule.sessionShift !== student.sessionShift) {
-      // If student belongs to a different shift, issue warning or allow supervisor override
     }
 
     const session = dbInstance.createOrResumeSession(student, schedule);
@@ -1619,6 +1917,24 @@ export function registerApiRoutes(router: Router) {
     });
   });
 
+  router.post('/api/exam/heartbeat', (req: Request, res: Response) => {
+    const { sessionId } = req.body || {};
+    if (!sessionId || typeof sessionId !== 'string') {
+      return res.status(400).json({ error: 'Parameter sessionId wajib diisi' });
+    }
+    const session = dbInstance.touchSessionHeartbeat(sessionId);
+    if (!session) {
+      return res.status(404).json({ error: 'Sesi ujian tidak ditemukan' });
+    }
+    res.json({
+      success: true,
+      serverTime: Date.now(),
+      status: session.status,
+      remainingSeconds: session.remainingSeconds,
+      session,
+    });
+  });
+
   router.post('/api/exam/save-answer', (req: Request, res: Response) => {
     const { sessionId, questionId, answer, isDoubtful } = req.body;
     const updated = dbInstance.saveAnswer(sessionId, questionId, answer, isDoubtful);
@@ -1629,7 +1945,7 @@ export function registerApiRoutes(router: Router) {
   });
 
   router.post('/api/exam/sync', (req: Request, res: Response) => {
-    const { sessionId, answers, doubtfulAnswers, remainingSeconds } = req.body || {};
+    const { sessionId, answers, doubtfulAnswers, remainingSeconds, violations } = req.body || {};
     if (!sessionId || typeof sessionId !== 'string') {
       return res.status(400).json({ error: 'Parameter sessionId wajib diisi' });
     }
@@ -1637,9 +1953,10 @@ export function registerApiRoutes(router: Router) {
       answers,
       doubtfulAnswers,
       remainingSeconds,
+      violations,
     });
     if (!updated) {
-      return res.status(400).json({ error: 'Gagal sinkronisasi ujian: sesi tidak ditemukan atau sudah selesai' });
+      return res.status(400).json({ error: 'Gagal sinkronisasi ujian: sesi tidak ditemukan atau didiskualifikasi' });
     }
     res.json({
       success: true,
@@ -1649,9 +1966,11 @@ export function registerApiRoutes(router: Router) {
   });
 
   router.post('/api/exam/violation', (req: Request, res: Response) => {
-    const { sessionId, type, message, snapshotUrl } = req.body;
+    const { sessionId, id, timestamp, type, message, snapshotUrl } = req.body || {};
     try {
       const { session, isLocked } = dbInstance.recordViolation(sessionId, {
+        id,
+        timestamp,
         type,
         message,
         snapshotUrl,
@@ -1670,12 +1989,14 @@ export function registerApiRoutes(router: Router) {
   });
 
   router.post('/api/exam/finish', (req: Request, res: Response) => {
-    const { sessionId } = req.body;
+    const { sessionId, answers, doubtfulAnswers, violations, offlineQueued } = req.body || {};
     try {
       const existingSession = dbInstance.getSessionById(sessionId);
       if (existingSession) {
+        const schedule = dbInstance.getScheduleById(existingSession.scheduleId);
         const lockState = dbInstance.getSessionFinishLockState(existingSession);
-        if (!lockState.canFinish) {
+        // Allow queued offline final submissions or already-finished schedule wrap-ups
+        if (!lockState.canFinish && !offlineQueued && schedule?.status !== 'finished') {
           const waitMin = Math.ceil(lockState.finishUnlockRemainingSeconds / 60);
           return res.status(403).json({
             error: `Tombol selesai belum aktif. Anda dapat menyelesaikan ujian mulai ${lockState.finishLockMinutesBeforeEnd} menit sebelum waktu/jadwal berakhir (tersisa sekitar ${waitMin} menit lagi).`,
@@ -1685,7 +2006,11 @@ export function registerApiRoutes(router: Router) {
           });
         }
       }
-      const session = dbInstance.submitExam(sessionId);
+      const session = dbInstance.submitExam(sessionId, {
+        answers,
+        doubtfulAnswers,
+        violations,
+      });
       res.json({
         success: true,
         session,
@@ -1918,6 +2243,71 @@ export function registerApiRoutes(router: Router) {
       res.json({ success: true, session });
     } catch (err: any) {
       res.status(400).json({ error: err.message || 'Gagal membuka kunci siswa' });
+    }
+  });
+
+  router.post('/api/proctor/activate-schedule', (req: Request, res: Response) => {
+    const { scheduleId, refreshToken } = req.body || {};
+    if (!scheduleId || typeof scheduleId !== 'string') {
+      return res.status(400).json({ error: 'Parameter scheduleId wajib diisi' });
+    }
+    try {
+      const schedule = dbInstance.activateScheduleByStaff(scheduleId, Boolean(refreshToken));
+      res.json({ success: true, schedule });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Gagal mengaktifkan jadwal ujian' });
+    }
+  });
+
+  // 9a. Admin-Only Force Close (Selesaikan Paksa Tes sesuai status jawaban terakhir)
+  router.post('/api/admin/exam/force-finish', (req: Request, res: Response) => {
+    const adminAuth = requireAdminAuth(req, res);
+    if (!adminAuth) return;
+
+    const { sessionId, adminName, reason } = req.body || {};
+    if (!sessionId || typeof sessionId !== 'string') {
+      return res.status(400).json({ error: 'Parameter sessionId wajib diisi' });
+    }
+
+    try {
+      const existing = dbInstance.getSessionById(sessionId);
+      if (!existing) {
+        return res.status(404).json({ error: 'Sesi ujian siswa tidak ditemukan' });
+      }
+      const actor = String(adminName || adminAuth.sub || 'Administrator CBT').trim();
+      const session = dbInstance.forceFinishExamByAdmin(sessionId, actor, reason);
+      res.json({
+        success: true,
+        session,
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Gagal menyelesaikan paksa sesi ujian' });
+    }
+  });
+
+  // 9b. Admin-Only Full Reset Exam Attempt From Scratch (Reset Pengerjaan Mulai Dari Awal)
+  router.post('/api/admin/exam/reset-attempt', (req: Request, res: Response) => {
+    const adminAuth = requireAdminAuth(req, res);
+    if (!adminAuth) return;
+
+    const { sessionId, adminName, reason } = req.body || {};
+    if (!sessionId || typeof sessionId !== 'string') {
+      return res.status(400).json({ error: 'Parameter sessionId wajib diisi' });
+    }
+
+    try {
+      const existing = dbInstance.getSessionById(sessionId);
+      if (!existing) {
+        return res.status(404).json({ error: 'Sesi ujian siswa tidak ditemukan' });
+      }
+      const actor = String(adminName || adminAuth.sub || 'Administrator CBT').trim();
+      const resetMeta = dbInstance.resetExamAttemptByAdmin(sessionId, actor, reason);
+      res.json({
+        success: true,
+        ...resetMeta,
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Gagal mereset pengerjaan ujian siswa dari awal' });
     }
   });
 

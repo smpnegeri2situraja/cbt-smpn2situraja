@@ -1,10 +1,12 @@
 import { auth, subscribeFirebaseAuth } from '../firebase.ts';
+import { StudentExamSession } from '../types/cbt.ts';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   checkFirestoreSeedExists,
   deleteDocsFromFirestore,
   FirestoreCollectionName,
   patchSessionInFirestore,
+  pullAllCbtDataFromFirestore,
   resolveCurrentFirebaseStaffAccess,
   ResolvedFirebaseStaffAccess,
   saveConfigToFirestore,
@@ -404,6 +406,47 @@ function mapScopeToCollection(scope: SyncScope): FirestoreCollectionName {
   return scope;
 }
 
+function canWriteCollectionToFirestore(
+  colName: FirestoreCollectionName,
+  op: 'upsert' | 'delete' = 'upsert'
+): boolean {
+  if (currentStaffAccess.isAdmin) return true;
+  if (!hasAnyStaffPrivilege()) return false;
+
+  if (op === 'delete') {
+    if (
+      colName === 'rooms' ||
+      colName === 'subjects' ||
+      colName === 'proctors' ||
+      colName === 'students' ||
+      colName === 'schedules'
+    ) {
+      return currentStaffAccess.isPanitia;
+    }
+    if (colName === 'questions') {
+      return currentStaffAccess.isTeacher || currentStaffAccess.isPanitia;
+    }
+    return false;
+  }
+
+  switch (colName) {
+    case 'rooms':
+    case 'subjects':
+    case 'proctors':
+    case 'students':
+      return currentStaffAccess.isPanitia;
+    case 'questions':
+    case 'schedules':
+      return currentStaffAccess.isTeacher || currentStaffAccess.isPanitia;
+    case 'broadcasts':
+      return currentStaffAccess.isProctor || currentStaffAccess.isPanitia;
+    case 'sessions':
+      return currentStaffAccess.isProctor || currentStaffAccess.isTeacher || currentStaffAccess.isPanitia;
+    default:
+      return false;
+  }
+}
+
 export async function flushCloudSyncQueue(): Promise<boolean> {
   if (!canSyncNow() || isSyncing) {
     emitStatus();
@@ -435,9 +478,10 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
       lastError: null,
     });
 
-    // 1. Process explicit deletes
+    // 1. Process explicit deletes (only collections allowed by active staff role)
     const deletesByCol = new Map<FirestoreCollectionName, string[]>();
     for (const del of pendingDeletes) {
+      if (!canWriteCollectionToFirestore(del.collection, 'delete')) continue;
       const list = deletesByCol.get(del.collection) || [];
       list.push(del.id);
       deletesByCol.set(del.collection, list);
@@ -448,16 +492,40 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
       markPushed(colName);
     }
 
-    // 2. Process minimal session patches (Guru essay grading / Proctor unlock)
-    for (const sp of pendingSessionPatches) {
-      markPushed('sessions');
-      await patchSessionInFirestore(sp.id, sp.patch, sp.fallbackRecord);
-      markPushed('sessions');
+    // 2. Process minimal session patches (Guru essay grading / Proctor unlock & realtime heartbeat)
+    if (canWriteCollectionToFirestore('sessions', 'upsert')) {
+      for (const sp of pendingSessionPatches) {
+        markPushed('sessions');
+        await patchSessionInFirestore(sp.id, sp.patch, sp.fallbackRecord);
+        markPushed('sessions');
+      }
     }
 
-    // 3. Process explicit single/small upserts
+    // 3. Process explicit single/small upserts allowed for current staff role
     const upsertsByCol = new Map<FirestoreCollectionName, any[]>();
     for (const item of pendingUpserts) {
+      if (item.collection === 'sessions' && !currentStaffAccess.isAdmin) {
+        // Non-admin roles update existing sessions safely via role-scoped patches instead of overwriting full doc
+        if (currentStaffAccess.isProctor && item.record?.id) {
+          markPushed('sessions');
+          await patchSessionInFirestore(
+            item.record.id,
+            {
+              status: item.record.status,
+              unlockLog: item.record.unlockLog,
+              lockCount: item.record.lockCount,
+              violations: item.record.violations,
+              lastSeenAt: item.record.lastSeenAt,
+              lastSyncedAt: item.record.lastSyncedAt,
+              connectionStatus: item.record.connectionStatus,
+            },
+            item.record
+          );
+          markPushed('sessions');
+        }
+        continue;
+      }
+      if (!canWriteCollectionToFirestore(item.collection, 'upsert')) continue;
       const list = upsertsByCol.get(item.collection) || [];
       list.push(item.record);
       upsertsByCol.set(item.collection, list);
@@ -493,32 +561,77 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
     }
 
     if (scopesWithoutStaffAccess.length > 0) {
-      const res = await fetch('/api/db/backup');
-      if (!res.ok) {
-        throw new Error('Gagal mengambil snapshot lokal untuk sinkronisasi cloud');
-      }
-      const backupPayload = await res.json();
-      const data = backupPayload?.data || backupPayload || {};
+      const hasConfigScopes =
+        scopesWithoutStaffAccess.includes('config') ||
+        scopesWithoutStaffAccess.includes('schoolProfile') ||
+        scopesWithoutStaffAccess.includes('dbConfig');
+      const allowedNonAdminScopes = scopesWithoutStaffAccess.filter(s => {
+        if (s === 'config' || s === 'schoolProfile' || s === 'dbConfig') {
+          return currentStaffAccess.isAdmin;
+        }
+        return canWriteCollectionToFirestore(mapScopeToCollection(s), 'upsert');
+      });
 
-      for (const scope of scopesWithoutStaffAccess) {
-        if (scope === 'config' && data.config) {
-          markPushed('cbt_configs');
-          await saveConfigToFirestore('system', data.config);
-        } else if (scope === 'schoolProfile' && data.schoolProfile) {
-          markPushed('cbt_configs');
-          await saveConfigToFirestore('schoolProfile', data.schoolProfile);
-        } else if (scope === 'dbConfig' && data.dbConfig) {
-          markPushed('cbt_configs');
-          await saveConfigToFirestore('database', {
-            ...data.dbConfig,
-            password: '••••••••',
-          });
-        } else {
-          const colName = mapScopeToCollection(scope);
-          const list = data[scope];
-          if (Array.isArray(list) && list.length > 0) {
-            markPushed(colName);
-            await upsertDocsToFirestore(colName, list);
+      if (allowedNonAdminScopes.length > 0 || (currentStaffAccess.isAdmin && hasConfigScopes)) {
+        const res = await fetch('/api/db/backup');
+        if (!res.ok) {
+          throw new Error('Gagal mengambil snapshot lokal untuk sinkronisasi cloud');
+        }
+        const backupPayload = await res.json();
+        const data = backupPayload?.data || backupPayload || {};
+
+        for (const scope of allowedNonAdminScopes) {
+          if (scope === 'config' && data.config) {
+            markPushed('cbt_configs');
+            await saveConfigToFirestore('system', data.config);
+          } else if (scope === 'schoolProfile' && data.schoolProfile) {
+            markPushed('cbt_configs');
+            await saveConfigToFirestore('schoolProfile', data.schoolProfile);
+          } else if (scope === 'dbConfig' && data.dbConfig) {
+            markPushed('cbt_configs');
+            await saveConfigToFirestore('database', {
+              ...data.dbConfig,
+              password: '••••••••',
+            });
+          } else if (scope === 'sessions' && !currentStaffAccess.isAdmin) {
+            // Reconcile sessions safely using role-scoped patches rather than full overwrite
+            const list = Array.isArray(data.sessions) ? (data.sessions as StudentExamSession[]) : [];
+            const recentSessions = [...list]
+              .sort((a, b) => (b.lastSyncedAt || b.startedAt || 0) - (a.lastSyncedAt || a.startedAt || 0))
+              .slice(0, 80);
+            for (const s of recentSessions) {
+              if (!s?.id) continue;
+              markPushed('sessions');
+              if (currentStaffAccess.isProctor) {
+                await patchSessionInFirestore(
+                  s.id,
+                  {
+                    status: s.status,
+                    unlockLog: s.unlockLog,
+                    lockCount: s.lockCount,
+                    violations: s.violations,
+                    lastSeenAt: s.lastSeenAt,
+                    lastSyncedAt: s.lastSyncedAt,
+                    connectionStatus: s.connectionStatus,
+                  },
+                  s
+                );
+              } else if (currentStaffAccess.isTeacher) {
+                await patchSessionInFirestore(s.id, {
+                  essayCorrections: s.essayCorrections,
+                  score: s.score,
+                  totalPoints: s.totalPoints,
+                  gradePercentage: s.gradePercentage,
+                });
+              }
+            }
+          } else {
+            const colName = mapScopeToCollection(scope);
+            const list = data[scope];
+            if (Array.isArray(list) && list.length > 0) {
+              markPushed(colName);
+              await upsertDocsToFirestore(colName, list);
+            }
           }
         }
       }
@@ -596,6 +709,7 @@ async function applyInboundSnapshotsToLocal(): Promise<void> {
 
   const patchData: Record<string, any> = {};
   const replacedCollections: string[] = [];
+  const upsertCollections: string[] = [];
   const pendingQueue = loadQueue();
   const pendingScopeSet = new Set<string>(pendingQueue.dirtyScopes);
 
@@ -619,12 +733,15 @@ async function applyInboundSnapshotsToLocal(): Promise<void> {
       continue;
     }
 
-    // Do not wipe local teachers (or proctors for non-Panitia/Admin) via self-filtered queries
+    // Merge self-filtered staff collections via id upsert without wiping existing local accounts
     const isRestrictedStaffCol =
       (colName === 'teachers' || (colName === 'proctors' && !currentStaffAccess.isAdmin && !currentStaffAccess.isPanitia)) &&
       !currentStaffAccess.isBootstrappedAdmin;
 
-    if (docs.length > 0 && !isRestrictedStaffCol) {
+    if (docs.length > 0 && isRestrictedStaffCol) {
+      patchData[colName] = docs;
+      upsertCollections.push(colName);
+    } else if (docs.length > 0 && !isRestrictedStaffCol) {
       patchData[colName] = docs;
       if (!isInitial && currentStaffAccess.isBootstrappedAdmin) {
         replacedCollections.push(colName);
@@ -641,7 +758,7 @@ async function applyInboundSnapshotsToLocal(): Promise<void> {
     const res = await fetch('/api/db/sync-merge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: patchData, replacedCollections }),
+      body: JSON.stringify({ data: patchData, replacedCollections, upsertCollections }),
     });
     if (!res.ok) return;
     const result = await res.json();
@@ -687,9 +804,9 @@ function teardownRealtimeListeners(): void {
   }
 }
 
-function startAdminServerRevisionPoller(): void {
+function startServerRevisionPoller(): void {
   if (serverRevisionTimer || typeof window === 'undefined') return;
-  if (!currentStaffAccess.isAdmin) return;
+  if (!hasAnyStaffPrivilege()) return;
 
   void (async () => {
     try {
@@ -704,7 +821,7 @@ function startAdminServerRevisionPoller(): void {
   })();
 
   serverRevisionTimer = setInterval(() => {
-    if (!canSyncNow() || !currentStaffAccess.isAdmin || isSyncing || isRestoringOrSeeding) return;
+    if (!canSyncNow() || !hasAnyStaffPrivilege() || isSyncing || isRestoringOrSeeding) return;
     void (async () => {
       try {
         const res = await fetch('/api/db/revision');
@@ -714,12 +831,25 @@ function startAdminServerRevisionPoller(): void {
         if (rev > lastObservedServerRevision) {
           lastObservedServerRevision = rev;
           const scopes = Array.isArray(data?.dirtyScopes) ? data.dirtyScopes : [];
-          // Mirror sessions and broadcasts written by students or Express routes without duplicating pending direct mutations
+          // Mirror Express-side mutations (student exams, proctor broadcasts, schedules, config) to Firestore based on active role privileges
           const q = loadQueue();
-          if (computePendingCount(q) === 0 && (scopes.includes('all') || scopes.includes('sessions') || scopes.includes('broadcasts'))) {
+          if (computePendingCount(q) === 0) {
             const syncScopes: SyncScope[] = [];
-            if (scopes.includes('sessions') || scopes.includes('all')) syncScopes.push('sessions');
-            if (scopes.includes('broadcasts') || scopes.includes('all')) syncScopes.push('broadcasts');
+            if ((scopes.includes('sessions') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isProctor || currentStaffAccess.isTeacher)) {
+              syncScopes.push('sessions');
+            }
+            if ((scopes.includes('broadcasts') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isProctor)) {
+              syncScopes.push('broadcasts');
+            }
+            if ((scopes.includes('schedules') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isTeacher)) {
+              syncScopes.push('schedules');
+            }
+            if ((scopes.includes('questions') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isTeacher)) {
+              syncScopes.push('questions');
+            }
+            if ((scopes.includes('config') || scopes.includes('all')) && currentStaffAccess.isAdmin) {
+              syncScopes.push('config');
+            }
             if (syncScopes.length > 0) {
               notifyCloudMutation({ scopes: syncScopes, immediate: true });
             }
@@ -820,9 +950,7 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
           }
         },
       });
-      if (currentStaffAccess.isAdmin) {
-        startAdminServerRevisionPoller();
-      }
+      startServerRevisionPoller();
       emitStatus();
     } catch (err) {
       console.warn('Tidak dapat memulai listener realtime Firestore:', err);
@@ -830,11 +958,57 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
   }
 }
 
+export async function pullAndMergeAuthorizedCloudData(): Promise<void> {
+  if (typeof window === 'undefined' || !navigator.onLine || !auth.currentUser?.emailVerified) return;
+  try {
+    currentStaffAccess = await resolveCurrentFirebaseStaffAccess();
+    const pulled = await pullAllCbtDataFromFirestore();
+    const d = pulled?.data || {};
+    const patchData: Record<string, any> = {};
+    const upsertCollections: string[] = [];
+
+    if (d.config) patchData.config = d.config;
+    if (d.schoolProfile) patchData.schoolProfile = d.schoolProfile;
+    if (d.dbConfig) patchData.dbConfig = d.dbConfig;
+
+    for (const colName of [
+      'rooms',
+      'classes',
+      'subjects',
+      'teachers',
+      'proctors',
+      'students',
+      'questions',
+      'schedules',
+      'sessions',
+      'broadcasts',
+    ] as const) {
+      const list = d[colName];
+      if (Array.isArray(list) && list.length > 0) {
+        patchData[colName] = list;
+        if (colName === 'teachers' || colName === 'proctors') {
+          upsertCollections.push(colName);
+        }
+      }
+    }
+
+    if (Object.keys(patchData).length > 0) {
+      await fetch('/api/db/sync-merge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: patchData, replacedCollections: [], upsertCollections }),
+      });
+    }
+  } catch (err) {
+    console.warn('Sinkronisasi awal data staf dari Firestore dilewati:', err);
+  }
+}
+
 export async function refreshCloudConnectionAndListeners(): Promise<void> {
   if (!started) return;
   try {
     const res = await fetch('/api/db/config');
-    if (res.ok) {
+    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
       const data = await res.json();
       if (data?.config?.engine) {
         currentEngine = data.config.engine;

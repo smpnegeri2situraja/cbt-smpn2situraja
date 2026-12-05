@@ -53,7 +53,8 @@
     "tokenAutoRotate": true,
     "tokenRefreshIntervalMinutes": 15,
     "timezoneOffsetMinutes": -420,
-    "finishLockMinutesBeforeEnd": 15
+    "finishLockMinutesBeforeEnd": 15,
+    "tokenNextChangeAt": 1796398868259
   },
   "subjects": [
     {
@@ -7194,7 +7195,7 @@
         "VII-C"
       ],
       "shuffleOptions": true,
-      "status": "draft",
+      "status": "finished",
       "lateToleranceMinutes": 15,
       "questionIds": [
         "q-1795528491162-0-se0o",
@@ -7247,7 +7248,7 @@
       ],
       "durationMinutes": 30,
       "lateToleranceMinutes": 15,
-      "status": "draft",
+      "status": "finished",
       "gradeLevel": "Kelas 8",
       "autoScheduleMode": false,
       "teacherName": "Dadan AR Rochman, S.Kom.",
@@ -7297,7 +7298,7 @@
         "q-1795531946845-pqe5"
       ],
       "startTime": "07:30",
-      "status": "draft",
+      "status": "finished",
       "endTime": "09:30",
       "durationMinutes": 30,
       "id": "sch-1795951616624",
@@ -9730,5 +9731,6 @@
     "concurrencyCapacity": 1000,
     "latencyMs": 549
   },
-  "broadcasts": []
+  "broadcasts": [],
+  "authSecret": "417e200dca84993c2205c31fea0e12408ae355cc0d65db5ac0e4f6ef49c8b7e7"
 }

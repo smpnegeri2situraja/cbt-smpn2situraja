@@ -14,7 +14,19 @@ import {
   finishExamSession,
   analyzeAIProctorSnapshot,
   fetchServerTime,
+  sendExamHeartbeat,
+  subscribeRealtimeStream,
 } from '../utils/api.ts';
+import {
+  saveActiveExamSnapshot,
+  loadOfflineExamSnapshot,
+  updateOfflineAnswersSnapshot,
+  markOfflineServerAnchor,
+  queueOfflineViolation,
+  markPendingOfflineFinish,
+  clearOfflineExamSnapshot,
+  flushOfflineExamQueue,
+} from '../utils/offlineExamSync.ts';
 import {
   playViolationAlarm,
   requestExamFullscreen,
@@ -41,6 +53,9 @@ import {
   FileText,
   Layers,
   Flag,
+  Wifi,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 import { MathRenderer, RichContentRenderer } from './MathRenderer.tsx';
 import { richTextToPlainText } from '../utils/richText.ts';
@@ -64,14 +79,36 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
   config,
   onExit,
 }) => {
-  const [session, setSession] = useState<StudentExamSession>(initialSession);
+  const [session, setSession] = useState<StudentExamSession>(() => {
+    const cached = loadOfflineExamSnapshot(initialSession.id);
+    if (cached && (cached.dirtyAnswers || (cached.queuedViolations && cached.queuedViolations.length > 0))) {
+      return {
+        ...initialSession,
+        answers: { ...(initialSession.answers || {}), ...(cached.answers || {}) },
+        doubtfulAnswers: { ...(initialSession.doubtfulAnswers || {}), ...(cached.doubtfulAnswers || {}) },
+        violations:
+          (cached.session?.violations?.length || 0) > (initialSession.violations?.length || 0)
+            ? cached.session.violations
+            : initialSession.violations,
+      };
+    }
+    return initialSession;
+  });
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [answers, setAnswers] = useState<Record<string, any>>(
-    initialSession.answers || {}
-  );
-  const [doubtfuls, setDoubtfuls] = useState<Record<string, boolean>>(
-    initialSession.doubtfulAnswers || {}
-  );
+  const [answers, setAnswers] = useState<Record<string, any>>(() => {
+    const cached = loadOfflineExamSnapshot(initialSession.id);
+    if (cached && cached.answers && Object.keys(cached.answers).length >= Object.keys(initialSession.answers || {}).length) {
+      return { ...(initialSession.answers || {}), ...cached.answers };
+    }
+    return initialSession.answers || {};
+  });
+  const [doubtfuls, setDoubtfuls] = useState<Record<string, boolean>>(() => {
+    const cached = loadOfflineExamSnapshot(initialSession.id);
+    if (cached && cached.doubtfulAnswers) {
+      return { ...(initialSession.doubtfulAnswers || {}), ...cached.doubtfulAnswers };
+    }
+    return initialSession.doubtfulAnswers || {};
+  });
   const [isLocked, setIsLocked] = useState(initialSession.status === 'LOCKED');
   const [isSubmitted, setIsSubmitted] = useState(initialSession.status === 'SUBMITTED');
   const initialRemainingSeconds = Math.max(
@@ -87,6 +124,19 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
   const [fontSize, setFontSize] = useState<'normal' | 'large' | 'xl'>('normal');
   const [savingStatus, setSavingStatus] = useState<string>('Tersimpan');
   const [recentWarning, setRecentWarning] = useState<string | null>(null);
+  const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+  const [hasPendingOfflineSync, setHasPendingOfflineSync] = useState<boolean>(() => {
+    const cached = loadOfflineExamSnapshot(initialSession.id);
+    return Boolean(cached && (cached.dirtyAnswers || (cached.queuedViolations && cached.queuedViolations.length > 0) || cached.pendingFinish));
+  });
+  const [pendingOfflineSubmit, setPendingOfflineSubmit] = useState<boolean>(() => {
+    const cached = loadOfflineExamSnapshot(initialSession.id);
+    return Boolean(cached?.pendingFinish);
+  });
+  const [finishErrorMsg, setFinishErrorMsg] = useState<string | null>(null);
+  const [isFlushingOffline, setIsFlushingOffline] = useState<boolean>(false);
 
   // Server-Synchronized Countdown Timer & Anti-Clock Manipulation State
   const [syncLatencyMs, setSyncLatencyMs] = useState<number | null>(null);
@@ -165,6 +215,8 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
   const sessionViolationsRef = useRef<ViolationRecord[]>(initialSession.violations || []);
   const [lastAutoSyncAt, setLastAutoSyncAt] = useState<number | null>(null);
   const [isAutoSyncingDb, setIsAutoSyncingDb] = useState<boolean>(false);
+  const [resetByAdminInfo, setResetByAdminInfo] = useState<{ reason: string } | null>(null);
+  const isResetRef = useRef<boolean>(false);
 
   useEffect(() => {
     answersRef.current = answers;
@@ -211,39 +263,131 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
   const currentQ = questions[currentIndex] || questions[0];
 
-  // 1. Handlers for Auto-Submit and Violation Reporting
+  // Ensure durable local offline snapshot exists as soon as ExamRunner mounts
+  useEffect(() => {
+    if (isSubmitted) {
+      clearOfflineExamSnapshot(session.id, student.id);
+      return;
+    }
+    const existing = loadOfflineExamSnapshot(session.id);
+    saveActiveExamSnapshot({
+      sessionId: session.id,
+      studentId: student.id,
+      scheduleId: schedule.id,
+      student,
+      session: {
+        ...session,
+        answers: answersRef.current,
+        doubtfulAnswers: doubtfulsRef.current,
+      },
+      schedule,
+      questions,
+      config,
+      answers: answersRef.current,
+      doubtfulAnswers: doubtfulsRef.current,
+      queuedViolations: existing?.queuedViolations || [],
+      dirtyAnswers: existing?.dirtyAnswers || false,
+      pendingFinish: existing?.pendingFinish || false,
+      pendingFinishAt: existing?.pendingFinishAt,
+      lastServerAnchorMs: existing?.lastServerAnchorMs || Date.now(),
+      lastRemainingSeconds: remainingSecRef.current,
+      updatedAt: Date.now(),
+    });
+  }, [session.id, student.id, schedule.id, isSubmitted]);
+
+  // 1. Handlers for Auto-Submit, Remote Force Close, Remote Reset, and Violation Reporting
+  const handleRemoteSessionReset = useCallback(
+    (reason?: string) => {
+      if (isResetRef.current) return;
+      isResetRef.current = true;
+      isSubmittedRef.current = true;
+      isLockedRef.current = false;
+      autoSubmittingRef.current = false;
+      if (autoSubmitRetryTimeoutRef.current) {
+        clearTimeout(autoSubmitRetryTimeoutRef.current);
+      }
+      clearOfflineExamSnapshot(session.id, student.id);
+      setIsLocked(false);
+      setFullscreenWarning(false);
+      setConfirmModalOpen(false);
+      setIsAutoSubmitting(false);
+      setPendingOfflineSubmit(false);
+      setHasPendingOfflineSync(false);
+      setResetByAdminInfo({
+        reason:
+          String(reason || '').trim() ||
+          'Sesi pengerjaan Anda direset mulai dari awal oleh Administrator CBT karena kendala perangkat.',
+      });
+    },
+    [session.id, student.id]
+  );
+
+  const handleRemoteForceSubmit = useCallback(
+    (authoritativeSession?: StudentExamSession) => {
+      if (isResetRef.current || isSubmittedRef.current) return;
+      isSubmittedRef.current = true;
+      isLockedRef.current = false;
+      autoSubmittingRef.current = false;
+      if (autoSubmitRetryTimeoutRef.current) {
+        clearTimeout(autoSubmitRetryTimeoutRef.current);
+      }
+      clearOfflineExamSnapshot(session.id, student.id);
+      setIsLocked(false);
+      setFullscreenWarning(false);
+      setConfirmModalOpen(false);
+      setIsAutoSubmitting(false);
+      setPendingOfflineSubmit(false);
+      setHasPendingOfflineSync(false);
+      setIsOfflineMode(false);
+      if (authoritativeSession) {
+        setSession(authoritativeSession);
+      }
+      setIsSubmitted(true);
+    },
+    [session.id, student.id]
+  );
+
   const handleAutoSubmit = useCallback(async () => {
-    if (isSubmittedRef.current || autoSubmittingRef.current) return;
+    if (isSubmittedRef.current || isResetRef.current || autoSubmittingRef.current) return;
     autoSubmittingRef.current = true;
     setIsAutoSubmitting(true);
     try {
-      try {
-        await syncExamSessionData(session.id, {
-          answers: answersRef.current,
-          doubtfulAnswers: doubtfulsRef.current,
-          remainingSeconds: remainingSecRef.current,
-        });
-      } catch {
-        // Proceed with auto-submit even if pre-finish bulk sync had transient error
-      }
-      const res = await finishExamSession(session.id);
+      const res = await finishExamSession(session.id, {
+        answers: answersRef.current,
+        doubtfulAnswers: doubtfulsRef.current,
+        violations: sessionViolationsRef.current,
+        offlineQueued: true,
+      });
+      clearOfflineExamSnapshot(session.id, student.id);
+      setPendingOfflineSubmit(false);
+      setHasPendingOfflineSync(false);
+      setIsOfflineMode(false);
       setSession(res.session);
       setIsSubmitted(true);
       setConfirmModalOpen(false);
     } catch (e) {
-      console.error('Gagal auto-submit ujian:', e);
+      console.warn('Auto-submit tertunda (koneksi offline), menyimpan antrean lokal:', e);
+      markPendingOfflineFinish(
+        session.id,
+        answersRef.current,
+        doubtfulsRef.current,
+        remainingSecRef.current
+      );
+      setPendingOfflineSubmit(true);
+      setHasPendingOfflineSync(true);
+      setIsOfflineMode(true);
       autoSubmittingRef.current = false;
       setIsAutoSubmitting(false);
       if (autoSubmitRetryTimeoutRef.current) {
         clearTimeout(autoSubmitRetryTimeoutRef.current);
       }
       autoSubmitRetryTimeoutRef.current = setTimeout(() => {
-        if (!isSubmittedRef.current) {
+        if (!isSubmittedRef.current && (typeof navigator === 'undefined' || navigator.onLine)) {
           void handleAutoSubmit();
         }
-      }, 3000);
+      }, 5000);
     }
-  }, [session.id]);
+  }, [session.id, student.id]);
 
   const handleTimerTick = useCallback((seconds: number) => {
     remainingSecRef.current = seconds;
@@ -266,7 +410,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
       message: string,
       options?: { skipNetworkSync?: boolean }
     ) => {
-      if (isSubmittedRef.current || isLockedRef.current || autoSubmittingRef.current) return;
+      if (isSubmittedRef.current || isResetRef.current || isLockedRef.current || autoSubmittingRef.current) return;
 
       const optimisticViolation: ViolationRecord = {
         id: `vio-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -306,8 +450,19 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
       if (options?.skipNetworkSync) return;
 
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        queueOfflineViolation(session.id, optimisticViolation);
+        setIsOfflineMode(true);
+        setHasPendingOfflineSync(true);
+        return;
+      }
+
       try {
-        const res = await reportExamViolation(session.id, type, message);
+        const res = await reportExamViolation(session.id, type, message, undefined, {
+          id: optimisticViolation.id,
+          timestamp: optimisticViolation.timestamp,
+        });
+        setIsOfflineMode(false);
         if (res?.isLocked) {
           isLockedRef.current = true;
           playViolationAlarm('lock');
@@ -327,24 +482,138 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
           }));
         }
       } catch (err) {
-        console.warn('Failed to sync violation to server (retained in session state):', err);
+        console.warn('Pelanggaran disimpan ke antrean offline untuk disinkronkan saat koneksi kembali:', err);
+        queueOfflineViolation(session.id, optimisticViolation);
+        setIsOfflineMode(true);
+        setHasPendingOfflineSync(true);
       }
     },
     [session.id, config?.maxViolations, showWarningToast]
   );
 
-  // 2. Real-Time Server-Synchronized Clock with 60s Tolerance & Anti-Tamper Verification
+  const flushQueuedOfflineWork = useCallback(async () => {
+    if (isSubmittedRef.current || isResetRef.current) return false;
+    const snap = loadOfflineExamSnapshot(session.id);
+    if (!snap) return false;
+    const hasWork = snap.dirtyAnswers || (snap.queuedViolations && snap.queuedViolations.length > 0) || snap.pendingFinish;
+    if (!hasWork) {
+      setHasPendingOfflineSync(false);
+      return true;
+    }
+
+    setIsFlushingOffline(true);
+    setSavingStatus('Menyinkronkan data offline...');
+    try {
+      const result = await flushOfflineExamQueue(session.id);
+      if (result.wasReset) {
+        handleRemoteSessionReset(result.resetReason);
+        return false;
+      }
+      if (result.submitted && result.session) {
+        setPendingOfflineSubmit(false);
+        setHasPendingOfflineSync(false);
+        setIsOfflineMode(false);
+        setSession(result.session);
+        setIsSubmitted(true);
+        setConfirmModalOpen(false);
+        setSavingStatus('Tersimpan di Server');
+        return true;
+      }
+      if (result.synced) {
+        setHasPendingOfflineSync(false);
+        setIsOfflineMode(false);
+        setSavingStatus('Tersimpan');
+        setLastAutoSyncAt(Date.now());
+        if (result.session) {
+          setSession(prev => ({
+            ...prev,
+            status: result.session!.status,
+            violations: result.session!.violations || prev.violations,
+          }));
+          if (result.session.status === 'IN_PROGRESS' && isLockedRef.current) {
+            isLockedRef.current = false;
+            setIsLocked(false);
+          } else if (result.session.status === 'LOCKED' && !isLockedRef.current) {
+            isLockedRef.current = true;
+            setIsLocked(true);
+          }
+        }
+        return true;
+      }
+    } catch {
+      setIsOfflineMode(true);
+      setHasPendingOfflineSync(true);
+      setSavingStatus('Tersimpan Lokal (Offline)');
+    } finally {
+      setIsFlushingOffline(false);
+    }
+    return false;
+  }, [session.id, handleRemoteSessionReset]);
+
+  // 2. Real-Time Server-Synchronized Clock with 60s Tolerance & Offline-Safe Fallback
   const TIME_DIFF_TOLERANCE_SEC = 60;
   const syncWithServer = useCallback(async (isInitial = false) => {
-    if (isSubmitted) return;
+    if (isSubmitted || isResetRef.current) return;
     setIsTimeSyncing(true);
     const t0 = performance.now();
     try {
       const syncData = await fetchServerTime(session.id);
+      if (syncData.isOfflineFallback) {
+        setIsOfflineMode(true);
+        setSavingStatus(prev => (prev === 'Tersimpan' ? 'Mode Offline (Lokal)' : prev));
+        return;
+      }
+
       const rtt = performance.now() - t0;
       setSyncLatencyMs(Math.round(rtt));
+      setIsOfflineMode(false);
 
-      // If server declares the session expired or submitted, auto submit immediately
+      // 1) Check if Admin reset this student's exam attempt from scratch
+      if (syncData.isReset || syncData.sessionNotFound) {
+        handleRemoteSessionReset(syncData.resetReason);
+        return;
+      }
+
+      // 2) Check if Admin already force-closed/submitted this session remotely
+      if (syncData.status === 'SUBMITTED') {
+        let latestSess: StudentExamSession | undefined;
+        try {
+          const sRes = await fetch(`/api/proctor/sessions?scheduleId=${encodeURIComponent(schedule.id)}`);
+          if (sRes.ok) {
+            const list: StudentExamSession[] = await sRes.json();
+            latestSess = list.find(s => s.id === session.id);
+          }
+        } catch {
+          // Use inline score summary if session fetch fails
+        }
+        handleRemoteForceSubmit(
+          latestSess || {
+            ...session,
+            status: 'SUBMITTED',
+            remainingSeconds: 0,
+            finishedAt: syncData.finishedAt ?? Date.now(),
+            score: syncData.score ?? session.score,
+            totalPoints: syncData.totalPoints ?? session.totalPoints,
+            gradePercentage: syncData.gradePercentage ?? session.gradePercentage,
+          }
+        );
+        return;
+      }
+
+      // Flush any offline buffered answers/violations/finish immediately upon connectivity
+      void flushQueuedOfflineWork();
+
+      if (syncData.status === 'IN_PROGRESS' && isLockedRef.current) {
+        isLockedRef.current = false;
+        setIsLocked(false);
+        setRecentWarning('Sesi Anda telah dibuka kembali oleh Admin / Pengawas!');
+        setTimeout(() => setRecentWarning(null), 5000);
+      } else if (syncData.status === 'LOCKED' && !isLockedRef.current) {
+        isLockedRef.current = true;
+        setIsLocked(true);
+      }
+
+      // If server declares the active session expired, auto submit immediately
       if (syncData.isExpired) {
         setSyncedRemainingSec(0);
         setLiveRemainingSec(0);
@@ -383,15 +652,14 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
             clockNoticeTimeoutRef.current = setTimeout(() => setClockTamperNotice(null), 6000);
           }
         } else {
-          // Difference <= 60 seconds is tolerated and NOT treated as cheating
           lastFlaggedClockDiffMsRef.current = null;
         }
       }
 
       if (typeof syncData.remainingSeconds === 'number') {
-        // Adjust for half network round-trip delay
         const halfRttSec = Math.floor((rtt / 2) / 1000);
         const authoritativeRemaining = Math.max(0, syncData.remainingSeconds - halfRttSec);
+        markOfflineServerAnchor(session.id, syncData.serverTime, authoritativeRemaining);
 
         setScheduleRemainingAnchor(prev => ({
           scheduleRemainingSec:
@@ -407,12 +675,10 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
           setTimerSyncRevision(r => r + 1);
           remainingSecRef.current = authoritativeRemaining;
         } else {
-          // Detect countdown timer drift or manipulation
           const localRemaining = remainingSecRef.current;
           const drift = localRemaining - authoritativeRemaining;
           const absDrift = Math.abs(drift);
 
-          // > 60 seconds difference between participant countdown and server is flagged as cheating
           if (absDrift > TIME_DIFF_TOLERANCE_SEC) {
             const warningMsg = `Selisih waktu ujian peserta dengan server terdeteksi (${Math.round(absDrift)} detik, melebihi toleransi 60 detik)! Waktu ujian otomatis disinkronkan kembali dengan server pusat.`;
             setClockTamperNotice(warningMsg);
@@ -426,7 +692,6 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
             if (clockNoticeTimeoutRef.current) clearTimeout(clockNoticeTimeoutRef.current);
             clockNoticeTimeoutRef.current = setTimeout(() => setClockTamperNotice(null), 6000);
           } else if (absDrift >= 4) {
-            // Difference <= 60 seconds: tolerated (not cheating), silently keep countdown synced with server
             setSyncedRemainingSec(authoritativeRemaining);
             setLiveRemainingSec(authoritativeRemaining);
             setTimerSyncRevision(r => r + 1);
@@ -439,40 +704,55 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
         }
       }
     } catch (err) {
-      console.warn('Gagal sinkronisasi waktu server:', err);
+      setIsOfflineMode(true);
+      console.warn('Mode offline aktif sementara, timer dan penyimpanan jawaban berjalan lokal:', err);
     } finally {
       setIsTimeSyncing(false);
     }
-  }, [isSubmitted, session.id, handleAutoSubmit, triggerViolation]);
+  }, [isSubmitted, schedule.id, session, handleAutoSubmit, triggerViolation, flushQueuedOfflineWork, handleRemoteSessionReset, handleRemoteForceSubmit]);
 
-  // Periodic server sync (every 10s) and immediate sync on window focus / visibility change
+  // Periodic server sync (every 10s), online/offline listeners, and immediate sync on focus
   useEffect(() => {
     if (isSubmitted) return;
 
-    // Initial server sync
     syncWithServer(true);
 
-    // Periodic ping every 10s
     const syncInterval = setInterval(() => {
       syncWithServer(false);
     }, 10000);
 
-    // Immediate sync on tab visibility or window focus (prevents background clock manipulation)
     const handleReactivation = () => {
       if (!document.hidden) {
         syncWithServer(false);
       }
     };
 
+    const handleOnline = () => {
+      setIsOfflineMode(false);
+      void sendExamHeartbeat(session.id).catch(() => {});
+      void flushQueuedOfflineWork().then(() => {
+        void syncWithServer(false);
+      });
+    };
+
+    const handleOffline = () => {
+      setIsOfflineMode(true);
+      setSavingStatus('Tersimpan Lokal (Offline)');
+    };
+
     window.addEventListener('focus', handleReactivation);
     document.addEventListener('visibilitychange', handleReactivation);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     return () => {
       clearInterval(syncInterval);
       window.removeEventListener('focus', handleReactivation);
       document.removeEventListener('visibilitychange', handleReactivation);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
     };
-  }, [syncWithServer, isSubmitted]);
+  }, [syncWithServer, isSubmitted, session.id, flushQueuedOfflineWork]);
 
   // 2b. Automatic Database Synchronization Every 5 Minutes (300.000 ms)
   const performFullDatabaseSync = useCallback(async () => {
@@ -484,12 +764,24 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
         answers: answersRef.current,
         doubtfulAnswers: doubtfulsRef.current,
         remainingSeconds: remainingSecRef.current,
+        violations: sessionViolationsRef.current,
       });
       setLastAutoSyncAt(Date.now());
+      setIsOfflineMode(false);
+      setHasPendingOfflineSync(false);
       setSavingStatus('Tersinkron ke DB');
     } catch (err) {
-      console.warn('Gagal sinkronisasi otomatis ke database (interval 5 menit):', err);
-      setSavingStatus('Gagal sinkron DB');
+      console.warn('Koneksi belum tersedia untuk sinkronisasi otomatis, disimpan lokal:', err);
+      updateOfflineAnswersSnapshot(
+        session.id,
+        answersRef.current,
+        doubtfulsRef.current,
+        remainingSecRef.current,
+        true
+      );
+      setIsOfflineMode(true);
+      setHasPendingOfflineSync(true);
+      setSavingStatus('Tersimpan Lokal (Offline)');
     } finally {
       setIsAutoSyncingDb(false);
     }
@@ -507,47 +799,85 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     };
   }, [isSubmitted, performFullDatabaseSync]);
 
-  // 3. Poll for Remote Proctor Unlock & Broadcasts
-  useEffect(() => {
-    const pollInterval = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/proctor/sessions?scheduleId=${schedule.id}`);
-        const list: StudentExamSession[] = await res.json();
-        const mySession = list.find(s => s.id === session.id);
+  // 3. Real-Time SSE + Fallback Poll for Remote Admin/Proctor Unlock, Force Close, Reset & Broadcasts
+  const checkLockAndBroadcasts = useCallback(async () => {
+    if (isSubmittedRef.current || isResetRef.current) return;
+    try {
+      const res = await fetch(`/api/proctor/sessions?scheduleId=${encodeURIComponent(schedule.id)}`);
+      if (!res.ok) return;
+      const list: StudentExamSession[] = await res.json();
+      const mySession = list.find(s => s.id === session.id);
 
-        if (mySession) {
-          if (mySession.status === 'IN_PROGRESS' && isLocked) {
-            setIsLocked(false);
-            setSession(mySession);
-            setRecentWarning('Sesi Anda telah dibuka kembali oleh Pengawas!');
-            setTimeout(() => setRecentWarning(null), 5000);
-          } else if (mySession.status === 'LOCKED' && !isLocked) {
-            setIsLocked(true);
-            setSession(mySession);
-          }
+      if (mySession) {
+        if (mySession.status === 'IN_PROGRESS' && isLockedRef.current) {
+          isLockedRef.current = false;
+          setIsLocked(false);
+          setSession(mySession);
+          setRecentWarning('Sesi Anda telah dibuka kembali oleh Pengawas / Administrator CBT!');
+          setTimeout(() => setRecentWarning(null), 5000);
+        } else if (mySession.status === 'LOCKED' && !isLockedRef.current) {
+          isLockedRef.current = true;
+          setIsLocked(true);
+          setSession(mySession);
+        } else if (mySession.status === 'SUBMITTED' && !isSubmittedRef.current) {
+          handleRemoteForceSubmit(mySession);
+          return;
         }
-
-        // Check broadcast
-        const bcRes = await fetch(`/api/proctor/broadcasts?roomName=${encodeURIComponent(student.roomName)}`);
-        const bcList = await bcRes.json();
-        if (bcList.length > 0) {
-          const latest = bcList[bcList.length - 1];
-          if (Date.now() - latest.timestamp < 1000 * 60 * 3) {
-            setRoomBroadcast(`${latest.sender}: "${latest.message}"`);
-          }
+      } else {
+        const verifyState = await fetchServerTime(session.id);
+        if (!verifyState.isOfflineFallback && (verifyState.isReset || verifyState.sessionNotFound)) {
+          handleRemoteSessionReset(verifyState.resetReason);
+          return;
         }
-      } catch (e) {
-        // network jitter
       }
-    }, 4000);
 
-    return () => clearInterval(pollInterval);
-  }, [session.id, schedule.id, isLocked, student.roomName]);
+      const bcRes = await fetch(`/api/proctor/broadcasts?roomName=${encodeURIComponent(student.roomName)}`);
+      if (bcRes.ok) {
+        const bcList = await bcRes.json();
+        if (Array.isArray(bcList) && bcList.length > 0) {
+          const latest = bcList[bcList.length - 1];
+          const ts = latest.timestamp || latest.sentAt || 0;
+          if (Date.now() - ts < 1000 * 60 * 3) {
+            setRoomBroadcast(`${latest.sender || latest.senderName || 'Pengawas'}: "${latest.message}"`);
+          }
+        }
+      }
+      setIsOfflineMode(false);
+    } catch {
+      // Network jitter / offline
+    }
+  }, [schedule.id, session.id, student.roomName, handleRemoteForceSubmit, handleRemoteSessionReset]);
+
+  useEffect(() => {
+    if (isSubmitted || resetByAdminInfo) return;
+    const unsubscribeSse = subscribeRealtimeStream(
+      { sessionId: session.id, scheduleId: schedule.id, roomName: student.roomName },
+      evt => {
+        if (evt.type === 'session_reset' && (!evt.sessionId || evt.sessionId === session.id)) {
+          void checkLockAndBroadcasts();
+          return;
+        }
+        if (evt.type === 'session_unlocked' || evt.type === 'session_update' || evt.type === 'broadcast_new') {
+          void checkLockAndBroadcasts();
+        }
+      }
+    );
+
+    const pollMs = isLocked ? 2500 : 6000;
+    const pollInterval = setInterval(() => {
+      void checkLockAndBroadcasts();
+    }, pollMs);
+
+    return () => {
+      unsubscribeSse();
+      clearInterval(pollInterval);
+    };
+  }, [session.id, schedule.id, isLocked, isSubmitted, resetByAdminInfo, student.roomName, checkLockAndBroadcasts]);
 
   // 5. Anti-Cheat Event Listeners (Tab switch, Window Blur, Navigation Away, Shortcuts, Fullscreen exit)
   useEffect(() => {
     const isExamGuardActive = () =>
-      !isSubmittedRef.current && !isLockedRef.current && !autoSubmittingRef.current;
+      !isSubmittedRef.current && !isResetRef.current && !isLockedRef.current && !autoSubmittingRef.current;
 
     let blurCheckTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -722,7 +1052,6 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('popstate', handlePopState);
     document.addEventListener('fullscreenchange', handleFullscreenChange);
-    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('contextmenu', handleContextMenu);
 
@@ -735,7 +1064,6 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.removeEventListener('popstate', handlePopState);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
-      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('contextmenu', handleContextMenu);
     };
@@ -808,109 +1136,154 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     };
   }, [config.aiProctoringEnabled, config.aiProctoringIntervalSec, isSubmitted, isLocked, session.id, triggerViolation]);
 
-  // Handle Answer Selection
-  const handleSelectOption = async (qId: string, optionId: string) => {
-    const isDoubtful = Boolean(doubtfuls[qId]);
-    setAnswers(prev => ({ ...prev, [qId]: optionId }));
-    setSavingStatus('Menyimpan...');
+  // Handle Answer Selection with Durable Offline Fallback
+  const persistAnswerWithOfflineSupport = async (
+    qId: string,
+    val: any,
+    isDoubtful: boolean,
+    nextAnswersMap: Record<string, any>,
+    nextDoubtfulsMap: Record<string, boolean>
+  ) => {
+    updateOfflineAnswersSnapshot(
+      session.id,
+      nextAnswersMap,
+      nextDoubtfulsMap,
+      remainingSecRef.current,
+      true
+    );
 
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsOfflineMode(true);
+      setHasPendingOfflineSync(true);
+      setSavingStatus('Tersimpan Lokal (Offline)');
+      return;
+    }
+
+    setSavingStatus('Menyimpan...');
     try {
-      await saveExamAnswer(session.id, qId, optionId, isDoubtful);
+      await saveExamAnswer(session.id, qId, val, isDoubtful);
+      updateOfflineAnswersSnapshot(
+        session.id,
+        nextAnswersMap,
+        nextDoubtfulsMap,
+        remainingSecRef.current,
+        false
+      );
+      setIsOfflineMode(false);
       setSavingStatus('Tersimpan');
     } catch {
-      setSavingStatus('Gagal simpan');
+      setIsOfflineMode(true);
+      setHasPendingOfflineSync(true);
+      setSavingStatus('Tersimpan Lokal (Offline)');
     }
+  };
+
+  const handleSelectOption = async (qId: string, optionId: string) => {
+    const isDoubtful = Boolean(doubtfuls[qId]);
+    const nextAnswers = { ...answersRef.current, [qId]: optionId };
+    answersRef.current = nextAnswers;
+    setAnswers(nextAnswers);
+    await persistAnswerWithOfflineSupport(qId, optionId, isDoubtful, nextAnswers, doubtfulsRef.current);
   };
 
   const handleToggleComplexOption = async (qId: string, optionId: string) => {
-    const currentList = Array.isArray(answers[qId]) ? (answers[qId] as string[]) : [];
-    let updatedList: string[];
-    if (currentList.includes(optionId)) {
-      updatedList = currentList.filter(o => o !== optionId);
-    } else {
-      updatedList = [...currentList, optionId];
-    }
-
-    setAnswers(prev => ({ ...prev, [qId]: updatedList }));
-    setSavingStatus('Menyimpan...');
-
-    try {
-      await saveExamAnswer(session.id, qId, updatedList, Boolean(doubtfuls[qId]));
-      setSavingStatus('Tersimpan');
-    } catch {
-      setSavingStatus('Gagal simpan');
-    }
+    const currentList = Array.isArray(answersRef.current[qId]) ? (answersRef.current[qId] as string[]) : [];
+    const updatedList = currentList.includes(optionId)
+      ? currentList.filter(o => o !== optionId)
+      : [...currentList, optionId];
+    const nextAnswers = { ...answersRef.current, [qId]: updatedList };
+    answersRef.current = nextAnswers;
+    setAnswers(nextAnswers);
+    await persistAnswerWithOfflineSupport(
+      qId,
+      updatedList,
+      Boolean(doubtfulsRef.current[qId]),
+      nextAnswers,
+      doubtfulsRef.current
+    );
   };
 
   const handleEssayChange = async (qId: string, text: string) => {
-    setAnswers(prev => ({ ...prev, [qId]: text }));
-    setSavingStatus('Menyimpan...');
-    try {
-      await saveExamAnswer(session.id, qId, text, Boolean(doubtfuls[qId]));
-      setSavingStatus('Tersimpan');
-    } catch {
-      setSavingStatus('Gagal simpan');
-    }
+    const nextAnswers = { ...answersRef.current, [qId]: text };
+    answersRef.current = nextAnswers;
+    setAnswers(nextAnswers);
+    await persistAnswerWithOfflineSupport(
+      qId,
+      text,
+      Boolean(doubtfulsRef.current[qId]),
+      nextAnswers,
+      doubtfulsRef.current
+    );
   };
 
   const handleMatchingSelect = async (qId: string, pairId: string, value: string) => {
-    const raw = answers[qId];
-    const current: Record<string, string> = (typeof raw === 'object' && raw !== null && !Array.isArray(raw))
-      ? { ...(raw as Record<string, string>) }
-      : {};
+    const raw = answersRef.current[qId];
+    const current: Record<string, string> =
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+        ? { ...(raw as Record<string, string>) }
+        : {};
     if (value.trim() === '') {
       delete current[pairId];
     } else {
       current[pairId] = value;
     }
-    setAnswers(prev => ({ ...prev, [qId]: current }));
-    setSavingStatus('Menyimpan...');
-    try {
-      await saveExamAnswer(session.id, qId, current, Boolean(doubtfuls[qId]));
-      setSavingStatus('Tersimpan');
-    } catch {
-      setSavingStatus('Gagal simpan');
-    }
+    const nextAnswers = { ...answersRef.current, [qId]: current };
+    answersRef.current = nextAnswers;
+    setAnswers(nextAnswers);
+    await persistAnswerWithOfflineSupport(
+      qId,
+      current,
+      Boolean(doubtfulsRef.current[qId]),
+      nextAnswers,
+      doubtfulsRef.current
+    );
   };
 
   const handleTrueFalseSelect = async (qId: string, itemId: string, value: boolean) => {
-    const raw = answers[qId];
-    const current: Record<string, boolean> = (typeof raw === 'object' && raw !== null && !Array.isArray(raw))
-      ? { ...(raw as Record<string, boolean>) }
-      : {};
+    const raw = answersRef.current[qId];
+    const current: Record<string, boolean> =
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+        ? { ...(raw as Record<string, boolean>) }
+        : {};
     current[itemId] = value;
-    setAnswers(prev => ({ ...prev, [qId]: current }));
-    setSavingStatus('Menyimpan...');
-    try {
-      await saveExamAnswer(session.id, qId, current, Boolean(doubtfuls[qId]));
-      setSavingStatus('Tersimpan');
-    } catch {
-      setSavingStatus('Gagal simpan');
-    }
+    const nextAnswers = { ...answersRef.current, [qId]: current };
+    answersRef.current = nextAnswers;
+    setAnswers(nextAnswers);
+    await persistAnswerWithOfflineSupport(
+      qId,
+      current,
+      Boolean(doubtfulsRef.current[qId]),
+      nextAnswers,
+      doubtfulsRef.current
+    );
   };
 
   const handleShortAnswerChange = async (qId: string, text: string) => {
-    setAnswers(prev => ({ ...prev, [qId]: text }));
-    setSavingStatus('Menyimpan...');
-    try {
-      await saveExamAnswer(session.id, qId, text, Boolean(doubtfuls[qId]));
-      setSavingStatus('Tersimpan');
-    } catch {
-      setSavingStatus('Gagal simpan');
-    }
+    const nextAnswers = { ...answersRef.current, [qId]: text };
+    answersRef.current = nextAnswers;
+    setAnswers(nextAnswers);
+    await persistAnswerWithOfflineSupport(
+      qId,
+      text,
+      Boolean(doubtfulsRef.current[qId]),
+      nextAnswers,
+      doubtfulsRef.current
+    );
   };
 
   const handleToggleDoubtful = async (qId: string) => {
-    const nextVal = !doubtfuls[qId];
-    setDoubtfuls(prev => ({ ...prev, [qId]: nextVal }));
-    setSavingStatus('Menyimpan status...');
-    try {
-      const currentAns = answers[qId] !== undefined ? answers[qId] : '';
-      await saveExamAnswer(session.id, qId, currentAns, nextVal);
-      setSavingStatus('Tersimpan');
-    } catch {
-      setSavingStatus('Gagal simpan');
-    }
+    const nextVal = !doubtfulsRef.current[qId];
+    const nextDoubtfuls = { ...doubtfulsRef.current, [qId]: nextVal };
+    doubtfulsRef.current = nextDoubtfuls;
+    setDoubtfuls(nextDoubtfuls);
+    const currentAns = answersRef.current[qId] !== undefined ? answersRef.current[qId] : '';
+    await persistAnswerWithOfflineSupport(
+      qId,
+      currentAns,
+      nextVal,
+      answersRef.current,
+      nextDoubtfuls
+    );
   };
 
   const handleJumpToFirstDoubtful = () => {
@@ -924,24 +1297,59 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
   const handleConfirmFinish = async () => {
     if (autoSubmittingRef.current || isSubmittedRef.current) return;
+    setFinishErrorMsg(null);
     autoSubmittingRef.current = true;
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      markPendingOfflineFinish(
+        session.id,
+        answersRef.current,
+        doubtfulsRef.current,
+        remainingSecRef.current
+      );
+      setPendingOfflineSubmit(true);
+      setHasPendingOfflineSync(true);
+      setIsOfflineMode(true);
+      setConfirmModalOpen(false);
+      autoSubmittingRef.current = false;
+      return;
+    }
+
     try {
-      try {
-        await syncExamSessionData(session.id, {
-          answers: answersRef.current,
-          doubtfulAnswers: doubtfulsRef.current,
-          remainingSeconds: remainingSecRef.current,
-        });
-      } catch {
-        // Proceed with finish even if pre-finish bulk sync had transient error
-      }
-      const res = await finishExamSession(session.id);
+      const res = await finishExamSession(session.id, {
+        answers: answersRef.current,
+        doubtfulAnswers: doubtfulsRef.current,
+        violations: sessionViolationsRef.current,
+      });
+      clearOfflineExamSnapshot(session.id, student.id);
+      setPendingOfflineSubmit(false);
+      setHasPendingOfflineSync(false);
+      setIsOfflineMode(false);
       setSession(res.session);
       setIsSubmitted(true);
       setConfirmModalOpen(false);
     } catch (e: any) {
       autoSubmittingRef.current = false;
-      alert(e.message || 'Gagal mengirim ujian');
+      const msg = String(e?.message || '');
+      const isNetworkErr =
+        (typeof navigator !== 'undefined' && !navigator.onLine) ||
+        e instanceof TypeError ||
+        /failed to fetch|network|load failed/i.test(msg);
+
+      if (isNetworkErr) {
+        markPendingOfflineFinish(
+          session.id,
+          answersRef.current,
+          doubtfulsRef.current,
+          remainingSecRef.current
+        );
+        setPendingOfflineSubmit(true);
+        setHasPendingOfflineSync(true);
+        setIsOfflineMode(true);
+        setConfirmModalOpen(false);
+      } else {
+        setFinishErrorMsg(msg || 'Gagal mengirim ujian. Silakan coba lagi.');
+      }
     }
   };
 
@@ -985,63 +1393,102 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     ? 0
     : Math.max(0, effectiveRemainingForFinishSec - lockThresholdSec);
 
+  // Render Admin Session Reset Screen (when Admin resets student attempt from scratch)
+  if (resetByAdminInfo) {
+    return (
+      <div className="min-h-screen bg-[#f6f8fb] text-slate-800 flex items-center justify-center p-4">
+        <div className="max-w-lg w-full bg-white rounded-2xl p-6 sm:p-8 border border-amber-200 shadow-sm text-center space-y-5">
+          <div className="w-16 h-16 bg-amber-50 text-amber-600 border border-amber-200 rounded-2xl flex items-center justify-center mx-auto">
+            <RefreshCw className="w-8 h-8" />
+          </div>
+
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 mb-1.5">
+              Reset Sesi oleh Administrator
+            </p>
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+              Pengerjaan Ujian Direset Dari Awal
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-600 mt-2 leading-relaxed">
+              Sesi ujian Anda untuk mata pelajaran <strong>{schedule.subjectName}</strong> telah direset mulai dari awal oleh Administrator CBT agar Anda dapat mengulang pengerjaan dengan lancar.
+            </p>
+          </div>
+
+          <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 text-left text-xs text-amber-950 space-y-1">
+            <div className="font-semibold">Keterangan Reset</div>
+            <div className="text-slate-700 leading-relaxed">{resetByAdminInfo.reason}</div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onExit}
+            className="w-full min-h-[46px] py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm rounded-xl transition-colors cursor-pointer"
+          >
+            Kembali ke Portal &amp; Mulai Ujian Baru
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // Render Post-Exam Submitted Screen
   if (isSubmitted) {
     const kkm = schedule.kkm || 75;
     const isPassed = (session.gradePercentage || 0) >= kkm;
 
     return (
-      <div className="min-h-screen bg-slate-50 text-slate-800 flex items-center justify-center p-4">
-        <div className="max-w-lg w-full bg-white rounded-3xl p-8 border border-slate-200 shadow-xl text-center space-y-6">
-          <div className="w-20 h-20 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-full flex items-center justify-center mx-auto shadow-xs">
-            <CheckCircle2 className="w-12 h-12" />
+      <div className="min-h-screen bg-[#f6f8fb] text-slate-800 flex items-center justify-center p-4">
+        <div className="max-w-lg w-full bg-white rounded-2xl p-6 sm:p-8 border border-slate-200 shadow-sm text-center space-y-5">
+          <div className="w-16 h-16 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-2xl flex items-center justify-center mx-auto">
+            <CheckCircle2 className="w-9 h-9" />
           </div>
 
           <div>
-            <h1 className="text-2xl font-black tracking-tight text-slate-900">
-              Ujian Berhasil Diselesaikan!
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
+              Ujian Berhasil Diselesaikan
             </h1>
-            <p className="text-sm text-slate-500 mt-1">
-              Jawaban Anda untuk mata pelajaran <b>{schedule.subjectName}</b> telah tersimpan aman di server pusat.
+            <p className="text-xs sm:text-sm text-slate-500 mt-1">
+              Jawaban Anda untuk mata pelajaran <strong>{schedule.subjectName}</strong> telah tersimpan aman di server pusat.
             </p>
           </div>
 
           {/* Student & Score card if permitted */}
-          <div className="bg-slate-50 rounded-2xl p-5 border border-slate-200 text-left space-y-3 font-mono text-xs text-slate-700">
-            <div className="flex justify-between border-b border-slate-200 pb-2">
-              <span className="text-slate-500">Nama Peserta:</span>
-              <span className="font-bold text-slate-900">{student.name}</span>
+          <div className="bg-slate-50 rounded-xl p-4 sm:p-5 border border-slate-200 text-left space-y-2.5 text-xs text-slate-700">
+            <div className="flex justify-between gap-2 border-b border-slate-200 pb-2">
+              <span className="text-slate-500">Nama Peserta</span>
+              <span className="font-semibold text-slate-900 text-right">{student.name}</span>
             </div>
-            <div className="flex justify-between border-b border-slate-200 pb-2">
-              <span className="text-slate-500">Nomor Peserta / NISN:</span>
-              <span className="text-slate-800">{student.noPeserta} ({student.nisn})</span>
+            <div className="flex justify-between gap-2 border-b border-slate-200 pb-2">
+              <span className="text-slate-500">Nomor Peserta / NISN</span>
+              <span className="font-mono tabular-nums text-slate-800">{student.noPeserta} ({student.nisn})</span>
             </div>
-            <div className="flex justify-between border-b border-slate-200 pb-2">
-              <span className="text-slate-500">Waktu Selesai:</span>
-              <span className="text-slate-800">
+            <div className="flex justify-between gap-2 border-b border-slate-200 pb-2">
+              <span className="text-slate-500">Waktu Selesai</span>
+              <span className="font-mono tabular-nums text-slate-800">
                 {new Date(session.finishedAt || Date.now()).toLocaleTimeString('id-ID')} WIB
               </span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Pelanggaran Tercatat:</span>
-              <span className={`${session.violations.length > 0 ? 'text-amber-600' : 'text-emerald-600'} font-bold`}>
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-500">Pelanggaran Tercatat</span>
+              <span className={`font-mono tabular-nums font-semibold ${session.violations.length > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
                 {session.violations.length} Kali
               </span>
             </div>
 
             {config.showScoreAfterSubmit && (
-              <div className="mt-4 pt-4 border-t border-slate-200 text-center">
-                <span className="text-xs uppercase tracking-wider text-slate-400 font-sans block mb-1">
+              <div className="mt-3 pt-4 border-t border-slate-200 text-center">
+                <span className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold block mb-1">
                   Nilai Perolehan CBT
                 </span>
-                <div className="text-5xl font-black text-blue-600">
+                <div className="text-4xl sm:text-5xl font-bold font-mono tabular-nums text-blue-600">
                   {session.gradePercentage ?? 0}
                 </div>
-                <div className="text-xs mt-1.5 font-sans font-semibold">
-                  Status: {isPassed ? (
-                    <span className="text-emerald-600 font-bold">TUNTAS (KKM {kkm})</span>
+                <div className="text-xs mt-1.5 font-semibold">
+                  Status:{' '}
+                  {isPassed ? (
+                    <span className="text-emerald-700">Tuntas (KKM {kkm})</span>
                   ) : (
-                    <span className="text-amber-600 font-bold">BELUM TUNTAS (KKM {kkm})</span>
+                    <span className="text-amber-700">Belum Tuntas (KKM {kkm})</span>
                   )}
                 </div>
               </div>
@@ -1049,8 +1496,9 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
           </div>
 
           <button
+            type="button"
             onClick={onExit}
-            className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl transition shadow-md shadow-blue-500/20"
+            className="w-full min-h-[46px] py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm rounded-xl transition-colors cursor-pointer"
           >
             Kembali ke Beranda Peserta
           </button>
@@ -1060,17 +1508,17 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800 flex flex-col select-none">
+    <div className="min-h-screen bg-[#f6f8fb] text-slate-800 flex flex-col select-none">
       {/* 1. BROADCAST NOTIFICATION BANNER */}
       {roomBroadcast && (
-        <div className="bg-amber-600 text-white px-4 py-2 text-xs font-semibold flex items-center justify-between shadow-md animate-bounce">
+        <div className="bg-amber-600 text-white px-4 py-2 text-xs font-semibold flex items-center justify-between shadow-sm">
           <div className="flex items-center space-x-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>PENGUMUMAN PENGAWAS: {roomBroadcast}</span>
           </div>
           <button
             onClick={() => setRoomBroadcast(null)}
-            className="text-amber-200 hover:text-white underline ml-4 text-[11px]"
+            className="text-amber-100 hover:text-white underline ml-4 text-[11px] cursor-pointer"
           >
             Tutup
           </button>
@@ -1079,7 +1527,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
       {/* 2. RECENT VIOLATION TOAST ALERT */}
       {recentWarning && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-rose-600 text-white px-6 py-3 rounded-2xl shadow-2xl flex items-center space-x-3 text-xs font-bold border-2 border-white/30 animate-pulse">
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-rose-600 text-white px-6 py-3 rounded-2xl shadow-xl flex items-center space-x-3 text-xs font-bold border border-white/30">
           <ShieldAlert className="w-5 h-5 shrink-0" />
           <span>{recentWarning}</span>
         </div>
@@ -1087,7 +1535,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
       {/* 2b. CLOCK TAMPER / MANIPULATION ALERT */}
       {clockTamperNotice && (
-        <div className="fixed top-36 left-1/2 -translate-x-1/2 z-50 bg-rose-700 text-white px-6 py-3.5 rounded-2xl shadow-2xl flex items-center space-x-3 text-xs font-bold border-2 border-amber-300 animate-bounce max-w-lg text-center">
+        <div className="fixed top-36 left-1/2 -translate-x-1/2 z-50 bg-rose-700 text-white px-6 py-3.5 rounded-2xl shadow-xl flex items-center space-x-3 text-xs font-bold border border-amber-300 max-w-lg text-center">
           <AlertTriangle className="w-6 h-6 shrink-0 text-amber-300" />
           <span>{clockTamperNotice}</span>
         </div>
@@ -1139,9 +1587,9 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
       {/* 4. TOTAL LOCKDOWN SCREEN (Terkunci oleh Sistem Anti-Curang) */}
       {isLocked && (
         <div className="fixed inset-0 z-50 bg-gradient-to-br from-rose-950 via-slate-950 to-black text-white flex items-center justify-center p-4">
-          <div className="max-w-xl w-full bg-slate-900/90 backdrop-blur-xl rounded-3xl p-8 border-2 border-rose-600 shadow-2xl text-center space-y-6">
-            <div className="w-24 h-24 bg-rose-600/30 text-rose-500 border border-rose-500/50 rounded-full flex items-center justify-center mx-auto shadow-inner animate-pulse">
-              <Lock className="w-12 h-12" />
+          <div className="max-w-xl w-full bg-slate-900/95 backdrop-blur-xl rounded-3xl p-8 border border-rose-600 shadow-2xl text-center space-y-6">
+            <div className="w-20 h-20 bg-rose-600/25 text-rose-400 border border-rose-500/40 rounded-full flex items-center justify-center mx-auto">
+              <Lock className="w-10 h-10" />
             </div>
 
             <div>
@@ -1170,48 +1618,48 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
               ))}
             </div>
 
-            {/* Instruction for Proctor Reset */}
+            {/* Instruction for Proctor / Admin Reset */}
             <div className="p-4 bg-slate-800/80 rounded-2xl border border-slate-700 text-xs text-slate-300 space-y-2">
               <p className="font-semibold text-white">
                 Cara Membuka Kunci:
               </p>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Silakan angkat tangan dan lapor kepada <b>Pengawas Ruangan ({student.roomName})</b>. 
-                Pengawas akan meninjau dan membuka kunci sesi Anda secara remote dari komputernya. 
+                Silakan lapor kepada <b>Pengawas Ruangan ({student.roomName})</b> atau <b>Administrator CBT</b>.
+                Pengawas/Admin akan meninjau dan membuka kunci layar Anda secara real-time.
                 Layar ini akan <b>terbuka otomatis secara langsung</b> tanpa Anda perlu me-refresh halaman.
               </p>
             </div>
 
             <div className="flex items-center justify-center space-x-2 text-[11px] font-mono text-slate-400">
-              <div className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-              <span>Menunggu sinyal reset dari pengawas...</span>
+              <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+              <span>Menunggu sinyal buka kunci real-time dari Admin / Pengawas...</span>
             </div>
           </div>
         </div>
       )}
 
       {/* 5. TOP EXAM HEADER */}
-      <header className="bg-white border-b border-slate-200 px-4 py-2.5 shadow-xs sticky top-0 z-30">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
+      <header className="bg-white/95 backdrop-blur-sm border-b border-slate-200 px-3 sm:px-5 h-14 flex items-center sticky top-0 z-30">
+        <div className="max-w-7xl w-full mx-auto flex items-center justify-between gap-2 sm:gap-4">
           {/* Left: Exam and Student info */}
-          <div className="flex items-center space-x-3">
+          <div className="flex items-center gap-2.5 min-w-0">
             <img
               src={config?.schoolLogo || DEFAULT_SCHOOL_LOGO}
               alt={config?.schoolName || 'Logo Sekolah'}
-              className="w-9 h-9 object-contain rounded-xl bg-white border border-slate-200 p-0.5 shadow-2xs shrink-0"
+              className="w-8 h-8 object-contain rounded-lg bg-white border border-slate-200 p-0.5 shrink-0"
             />
-            <div>
-              <div className="text-xs font-bold text-slate-900 truncate max-w-[180px] sm:max-w-xs">
-                {schedule.subjectName} • {schedule.title}
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 truncate max-w-[140px] sm:max-w-xs">
+                {schedule.subjectName} · {schedule.title}
               </div>
-              <div className="text-[11px] text-slate-500 font-mono">
+              <div className="text-[11px] text-slate-500 font-mono truncate">
                 {student.name} ({student.classRoom})
               </div>
             </div>
           </div>
 
           {/* Center: Server-Synchronized Countdown Timer */}
-          <div className="flex items-center space-x-2 sm:space-x-3">
+          <div className="flex items-center gap-2 shrink-0">
             <ExamCountdownTimer
               remainingSeconds={syncedRemainingSec}
               syncRevision={timerSyncRevision}
@@ -1228,7 +1676,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
             {/* Violation Counter Badge */}
             <div
               title={`Pelanggaran tercatat: ${session.violations.length} dari batas ${config.maxViolations}`}
-              className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border ${
+              className={`hidden sm:flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border tabular-nums ${
                 session.violations.length > 0
                   ? 'bg-rose-50 text-rose-700 border-rose-200'
                   : 'bg-emerald-50 text-emerald-700 border-emerald-200'
@@ -1240,24 +1688,27 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
           </div>
 
           {/* Right: Drawer & Finish buttons */}
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {/* Font size toggle */}
-            <div className="hidden md:flex items-center space-x-1 bg-slate-100 p-1 rounded-lg text-xs">
+            <div className="hidden md:flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-xl border border-slate-200 text-xs">
               <button
+                type="button"
                 onClick={() => setFontSize('normal')}
-                className={`px-2 py-0.5 rounded ${fontSize === 'normal' ? 'bg-white font-bold shadow-xs text-slate-900' : 'text-slate-500'}`}
+                className={`px-2 py-1 rounded-lg cursor-pointer ${fontSize === 'normal' ? 'bg-white font-semibold shadow-xs text-slate-900' : 'text-slate-500'}`}
               >
                 A
               </button>
               <button
+                type="button"
                 onClick={() => setFontSize('large')}
-                className={`px-2 py-0.5 rounded text-sm ${fontSize === 'large' ? 'bg-white font-bold shadow-xs text-slate-900' : 'text-slate-500'}`}
+                className={`px-2 py-1 rounded-lg text-sm cursor-pointer ${fontSize === 'large' ? 'bg-white font-semibold shadow-xs text-slate-900' : 'text-slate-500'}`}
               >
                 A+
               </button>
               <button
+                type="button"
                 onClick={() => setFontSize('xl')}
-                className={`px-2 py-0.5 rounded text-base ${fontSize === 'xl' ? 'bg-white font-bold shadow-xs text-slate-900' : 'text-slate-500'}`}
+                className={`px-2 py-1 rounded-lg text-base cursor-pointer ${fontSize === 'xl' ? 'bg-white font-semibold shadow-xs text-slate-900' : 'text-slate-500'}`}
               >
                 A++
               </button>
@@ -1265,12 +1716,13 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
             {/* Question Drawer button */}
             <button
+              type="button"
               onClick={() => setDrawerOpen(!drawerOpen)}
-              className="flex items-center space-x-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold transition border border-slate-200"
+              className="flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] bg-slate-100 hover:bg-slate-200/80 text-slate-700 rounded-xl text-xs font-semibold transition-colors border border-slate-200 cursor-pointer whitespace-nowrap"
             >
               <Grid className="w-4 h-4" />
               <span className="hidden sm:inline">Daftar Soal</span>
-              <span className="sm:hidden">{currentIndex + 1}/{questions.length}</span>
+              <span className="sm:hidden tabular-nums">{currentIndex + 1}/{questions.length}</span>
             </button>
 
             {/* Selesai button */}
@@ -1285,14 +1737,14 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
                   ? 'Selesaikan dan kirim jawaban ujian'
                   : `Tombol Selesai dinonaktifkan hingga ${finishLockMin} menit sebelum durasi/jadwal akhir berakhir (aktif dalam ${formatExamTime(finishUnlockRemainingSec)}).`
               }
-              className={`flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow-xs ${
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 min-h-[38px] rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
                 canFinishExam
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
-                  : 'bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed'
+                  : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
               }`}
             >
               {canFinishExam ? <Check className="w-4 h-4" /> : <Lock className="w-3.5 h-3.5" />}
-              <span>
+              <span className="tabular-nums">
                 {canFinishExam
                   ? 'Selesai'
                   : `Selesai (${formatExamTime(finishUnlockRemainingSec)})`}
@@ -1302,83 +1754,120 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
         </div>
       </header>
 
+      {/* 5b. REAL-TIME CONNECTION & OFFLINE RESILIENCE BANNER */}
+      {(pendingOfflineSubmit || isOfflineMode || hasPendingOfflineSync) && (
+        <div
+          className={`px-4 py-2 text-xs font-medium border-b ${
+            pendingOfflineSubmit
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : isOfflineMode
+              ? 'bg-amber-50 border-amber-200 text-amber-950'
+              : 'bg-blue-50 border-blue-200 text-blue-900'
+          }`}
+        >
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {isOfflineMode ? (
+                <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
+              ) : (
+                <Wifi className="w-4 h-4 text-emerald-700 shrink-0" />
+              )}
+              <span>
+                {pendingOfflineSubmit
+                  ? 'Jawaban akhir tersimpan aman di perangkat. Menunggu koneksi untuk mengirim otomatis.'
+                  : isOfflineMode
+                  ? 'Mode Offline — Anda tetap dapat mengerjakan & menandai soal. Jawaban disinkronkan saat tersambung kembali.'
+                  : 'Menyinkronkan jawaban lokal ke server pusat...'}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isFlushingOffline}
+              onClick={() => void flushQueuedOfflineWork()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${isFlushingOffline ? 'animate-spin' : ''}`} />
+              <span>{pendingOfflineSubmit ? 'Coba Kirim' : 'Sinkronkan'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 6. MAIN QUESTION AREA */}
-      <div className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-4 gap-6">
+      <div className="flex-1 max-w-5xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 grid grid-cols-1 lg:grid-cols-4 gap-5">
         {/* Left: Question Box (3 cols on desktop) */}
         <div className="lg:col-span-3 flex flex-col space-y-4">
-          <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs flex-1 flex flex-col justify-between">
+          <div className="bg-white rounded-2xl p-5 sm:p-7 border border-slate-200 shadow-xs flex-1 flex flex-col justify-between">
             <div>
               {/* Question Header */}
-              <div className="flex flex-wrap items-center justify-between pb-4 border-b border-slate-200 mb-5 gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-base font-black text-slate-900">
+              <div className="flex flex-wrap items-center justify-between pb-3.5 border-b border-slate-100 mb-5 gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-base font-bold text-slate-900 tabular-nums">
                     Soal No. {currentIndex + 1}
                   </span>
-                  <span className="text-xs text-slate-400">dari {questions.length}</span>
+                  <span className="text-xs text-slate-400 tabular-nums">/ {questions.length}</span>
 
-                  {/* Ragu-Ragu Flag Badge */}
-                  {doubtfuls[currentQ?.id] && (
-                    <span className="inline-flex items-center space-x-1.5 text-[11px] font-black px-2.5 py-0.5 rounded-full bg-amber-400 text-amber-950 border border-amber-500 shadow-2xs animate-pulse">
-                      <Flag className="w-3.5 h-3.5 fill-amber-950" />
-                      <span>RAGU-RAGU</span>
-                    </span>
-                  )}
-                  
-                  {/* Type Badge */}
-                  <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 uppercase tracking-wide">
+                  <span className="text-slate-300">·</span>
+
+                  <span className="font-semibold text-blue-700">
                     {currentQ?.type === 'pg' && 'Pilihan Ganda'}
                     {currentQ?.type === 'pg_kompleks' && 'PG Kompleks'}
                     {currentQ?.type === 'menjodohkan' && 'Menjodohkan'}
                     {currentQ?.type === 'isian' && 'Isian Singkat'}
                     {currentQ?.type === 'benar_salah' && 'Benar / Salah'}
-                    {currentQ?.type === 'uraian' && 'Uraian / Essay'}
+                    {currentQ?.type === 'uraian' && 'Uraian'}
                   </span>
 
-                  {/* Cognitive Level Badge */}
                   {currentQ?.level && (
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md uppercase tracking-wider ${
-                        currentQ.level === 'HOTS'
-                          ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                          : currentQ.level === 'MOTS'
-                          ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                          : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                      }`}
-                    >
-                      {currentQ.level}
-                    </span>
+                    <>
+                      <span className="text-slate-300">·</span>
+                      <span
+                        className={`font-semibold ${
+                          currentQ.level === 'HOTS'
+                            ? 'text-rose-700'
+                            : currentQ.level === 'MOTS'
+                            ? 'text-amber-700'
+                            : 'text-emerald-700'
+                        }`}
+                      >
+                        {currentQ.level}
+                      </span>
+                    </>
                   )}
 
-                  {/* Topic badge */}
                   {currentQ?.topic && (
-                    <span className="text-[10px] text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded">
-                      {currentQ.topic}
+                    <>
+                      <span className="text-slate-300">·</span>
+                      <span className="text-slate-500 font-medium">{currentQ.topic}</span>
+                    </>
+                  )}
+
+                  {/* Active Flag */}
+                  {doubtfuls[currentQ?.id] && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200">
+                      <Flag className="w-3 h-3 fill-amber-600 text-amber-600" />
+                      <span>Ragu-ragu</span>
                     </span>
                   )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-xs">
-                  <span className="text-slate-500">Bobot: <b className="text-slate-800">{currentQ?.points} Poin</b></span>
+                  <span className="text-slate-500 tabular-nums">Bobot: <strong className="text-slate-800">{currentQ?.points} Poin</strong></span>
                   <span
                     title={
                       lastAutoSyncAt
                         ? `Auto-sinkronisasi DB setiap 5 menit aktif. Sinkronisasi terakhir: ${new Date(lastAutoSyncAt).toLocaleTimeString('id-ID')}`
                         : 'Auto-sinkronisasi database otomatis aktif setiap 5 menit'
                     }
-                    className={`text-[11px] font-mono flex items-center space-x-1 ${
-                      isAutoSyncingDb ? 'text-blue-600' : 'text-emerald-600'
+                    className={`text-[11px] font-mono tabular-nums flex items-center gap-1.5 ${
+                      isAutoSyncingDb ? 'text-blue-600' : 'text-emerald-700'
                     }`}
                   >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full animate-pulse ${
-                        isAutoSyncingDb ? 'bg-blue-500' : 'bg-emerald-500'
-                      }`}
-                    />
                     <span>
                       {savingStatus}
                       {lastAutoSyncAt
-                        ? ` • Sinkron ${new Date(lastAutoSyncAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}`
-                        : ' • Auto-sinkron 5 mnt'}
+                        ? ` · ${new Date(lastAutoSyncAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}`
+                        : ''}
                     </span>
                   </span>
                 </div>
@@ -1395,15 +1884,15 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
               {/* Formula LaTeX (if available) */}
               {currentQ?.formulaLatex && (
-                <div className="mb-6 p-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-x-auto">
+                <div className="mb-6 p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-center overflow-x-auto">
                   <MathRenderer expression={currentQ.formulaLatex} displayMode={true} />
                 </div>
               )}
 
               {/* Media Stimulus: Audio */}
               {currentQ?.audioUrl && (
-                <div className="mb-6 p-4 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 flex flex-col space-y-2">
-                  <div className="flex items-center space-x-2 text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                <div className="mb-6 p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 flex flex-col space-y-2">
+                  <div className="flex items-center space-x-2 text-xs font-bold text-indigo-700">
                     <Volume2 className="w-4 h-4" />
                     <span>Audio Listening / Stimulus Suara:</span>
                   </div>
@@ -1416,7 +1905,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
               {/* Media Stimulus: Video */}
               {currentQ?.videoUrl && (
-                <div className="mb-6 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-black aspect-video max-w-lg mx-auto">
+                <div className="mb-6 rounded-xl overflow-hidden border border-slate-200 bg-black aspect-video max-w-lg mx-auto">
                   <video controls className="w-full h-full object-contain">
                     <source src={currentQ.videoUrl} type="video/mp4" />
                     Browser Anda tidak mendukung elemen video.
@@ -1426,7 +1915,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
               {/* Media Stimulus: Image */}
               {currentQ?.imageUrl && (
-                <div className="mb-6 max-w-md mx-auto rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 shadow-xs">
+                <div className="mb-6 max-w-md mx-auto rounded-xl overflow-hidden border border-slate-200 shadow-xs">
                   <img src={currentQ.imageUrl} alt="Ilustrasi Soal" className="w-full h-auto object-contain max-h-72" />
                 </div>
               )}
@@ -1747,11 +2236,12 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
             </div>
 
             {/* Navigation & Doubtful Footer */}
-            <div className="pt-6 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 mt-8">
+            <div className="pt-5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5 mt-7">
               <button
+                type="button"
                 disabled={currentIndex === 0}
                 onClick={() => setCurrentIndex(prev => Math.max(0, prev - 1))}
-                className="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold flex items-center space-x-1.5 transition cursor-pointer"
+                className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
                 <span>Sebelumnya</span>
@@ -1761,21 +2251,22 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
               <button
                 type="button"
                 onClick={() => handleToggleDoubtful(currentQ.id)}
-                className={`px-4 sm:px-5 py-2.5 rounded-xl text-xs font-bold border transition flex items-center space-x-2 shadow-xs cursor-pointer ${
+                className={`min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl text-xs font-semibold border transition-colors flex items-center gap-2 cursor-pointer ${
                   doubtfuls[currentQ.id]
-                    ? 'bg-amber-400 text-amber-950 border-amber-500 ring-2 ring-amber-300 shadow-amber-300/40'
-                    : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                    ? 'bg-amber-400 text-amber-950 border-amber-500 ring-1 ring-amber-400'
+                    : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
                 }`}
                 title="Tandai nomor soal ini jika Anda ragu-ragu dan ingin meninjaunya kembali"
               >
                 <Flag className={`w-4 h-4 ${doubtfuls[currentQ.id] ? 'fill-amber-950 text-amber-950' : 'text-amber-700'}`} />
-                <span>{doubtfuls[currentQ.id] ? 'Ragu-Ragu (Ditandai)' : 'Tandai Ragu-Ragu'}</span>
+                <span>{doubtfuls[currentQ.id] ? 'Ragu-Ragu (Ditandai)' : 'Ragu-Ragu'}</span>
               </button>
 
               {currentIndex < questions.length - 1 ? (
                 <button
+                  type="button"
                   onClick={() => setCurrentIndex(prev => Math.min(questions.length - 1, prev + 1))}
-                  className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center space-x-1.5 transition shadow-xs cursor-pointer"
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <span>Selanjutnya</span>
                   <ChevronRight className="w-4 h-4" />
@@ -1792,10 +2283,10 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
                       ? 'Kirim seluruh jawaban ujian'
                       : `Tombol Kirim Ujian aktif ${finishLockMin} menit sebelum durasi/jadwal berakhir (dalam ${formatExamTime(finishUnlockRemainingSec)}).`
                   }
-                  className={`px-5 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition shadow-xs ${
+                  className={`min-h-[44px] px-5 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                     canFinishExam
                       ? 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
-                      : 'bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed'
+                      : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                   }`}
                 >
                   {canFinishExam ? (
@@ -1989,46 +2480,43 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
       {/* 8. CONFIRMATION FINISH MODAL */}
       {confirmModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="max-w-md w-full bg-white rounded-3xl p-6 border border-slate-200 shadow-2xl space-y-5 text-slate-800">
+        <div className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-2xl p-6 border border-slate-200 shadow-xl space-y-5 text-slate-800">
             <div className="text-center">
-              <div className="w-14 h-14 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-2xl flex items-center justify-center mx-auto mb-3">
-                <Check className="w-8 h-8" />
+              <div className="w-12 h-12 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-xl flex items-center justify-center mx-auto mb-3">
+                <Check className="w-6 h-6" />
               </div>
               <h3 className="text-lg font-bold text-slate-900">
                 Konfirmasi Penyelesaian Ujian
               </h3>
               <p className="text-xs text-slate-500 mt-1">
-                Apakah Anda yakin ingin mengakhiri sesi ujian ini? Setelah dikirim, jawaban tidak dapat diubah lagi.
+                Setelah dikirim, jawaban tidak dapat diubah kembali.
               </p>
             </div>
 
-            {/* Answer Summary Pills */}
-            <div className="grid grid-cols-3 gap-2 text-center text-xs font-semibold">
-              <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl">
-                <div className="text-xl font-black text-blue-600">{answeredCount}</div>
-                <div className="text-[10px] text-slate-500">Dijawab</div>
+            {/* Answer Summary */}
+            <div className="grid grid-cols-3 gap-2 text-center text-xs font-semibold tabular-nums">
+              <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl">
+                <div className="text-xl font-bold font-mono text-blue-700">{answeredCount}</div>
+                <div className="text-[11px] text-slate-600">Dijawab</div>
               </div>
-              <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl">
-                <div className="text-xl font-black text-amber-700">{doubtfulCount}</div>
-                <div className="text-[10px] text-amber-800 font-bold">Ragu-Ragu</div>
+              <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-xl">
+                <div className="text-xl font-bold font-mono text-amber-700">{doubtfulCount}</div>
+                <div className="text-[11px] text-amber-800">Ragu-Ragu</div>
               </div>
-              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl">
-                <div className="text-xl font-black text-rose-600">{unansweredCount}</div>
-                <div className="text-[10px] text-slate-500">Kosong</div>
+              <div className="p-3 bg-rose-50/70 border border-rose-200 rounded-xl">
+                <div className="text-xl font-bold font-mono text-rose-700">{unansweredCount}</div>
+                <div className="text-[11px] text-slate-600">Kosong</div>
               </div>
             </div>
 
             {/* Warning & Direct Jump for Doubtful Questions */}
             {doubtfulCount > 0 && (
-              <div className="p-4 bg-amber-50 border border-amber-300 rounded-2xl text-amber-900 space-y-2.5 text-left">
-                <div className="flex items-center space-x-2 font-bold text-xs text-amber-900">
+              <div className="p-3.5 bg-amber-50/80 border border-amber-200 rounded-xl text-amber-900 space-y-2 text-left">
+                <div className="flex items-center gap-2 font-semibold text-xs">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>Perhatian: Ada {doubtfulCount} nomor yang masih ditandai Ragu-Ragu!</span>
+                  <span>Ada {doubtfulCount} nomor masih ditandai Ragu-Ragu</span>
                 </div>
-                <p className="text-[11px] text-amber-800 leading-relaxed">
-                  Anda dapat meninjau kembali jawaban sebelum melakukan submit akhir. Klik nomor soal di bawah untuk langsung menuju soal tersebut:
-                </p>
                 <div className="flex flex-wrap gap-1.5 pt-1 max-h-28 overflow-y-auto">
                   {questions.map((q, idx) => {
                     if (!doubtfuls[q.id]) return null;
@@ -2040,7 +2528,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
                           setCurrentIndex(idx);
                           setConfirmModalOpen(false);
                         }}
-                        className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-500 text-amber-950 font-black text-xs border border-amber-500 shadow-2xs transition flex items-center space-x-1 cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-500 text-amber-950 font-semibold text-xs border border-amber-500 transition-colors flex items-center gap-1 cursor-pointer"
                       >
                         <Flag className="w-3 h-3 fill-amber-950" />
                         <span>No. {idx + 1}</span>
@@ -2052,27 +2540,34 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
             )}
 
             {unansweredCount > 0 && (
-              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center space-x-2">
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
-                <span>Perhatian: Masih ada {unansweredCount} soal yang belum Anda jawab!</span>
+                <span>Masih ada {unansweredCount} soal yang belum dijawab.</span>
               </div>
             )}
 
             {!canFinishExam && (
-              <div className="p-3 bg-slate-100 border border-slate-300 text-slate-700 rounded-xl text-xs flex items-center space-x-2">
+              <div className="p-3 bg-slate-50 border border-slate-200 text-slate-700 rounded-xl text-xs flex items-center gap-2">
                 <Lock className="w-4 h-4 shrink-0 text-slate-500" />
                 <span>
-                  Tombol kirim ujian belum aktif. Dapat digunakan mulai <b>{finishLockMin} menit</b> sebelum durasi/jadwal berakhir (<b>{formatExamTime(finishUnlockRemainingSec)}</b> lagi).
+                  Tombol kirim aktif mulai <strong>{finishLockMin} menit</strong> sebelum durasi berakhir (<strong>{formatExamTime(finishUnlockRemainingSec)}</strong> lagi).
                 </span>
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row space-y-2 sm:space-y-0 sm:space-x-3 pt-2">
+            {finishErrorMsg && (
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs flex items-center gap-2 font-medium">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{finishErrorMsg}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
               {doubtfulCount > 0 ? (
                 <button
                   type="button"
                   onClick={handleJumpToFirstDoubtful}
-                  className="flex-1 py-3 rounded-xl bg-amber-100 hover:bg-amber-200 border border-amber-300 font-bold text-amber-900 text-xs transition flex items-center justify-center space-x-1.5"
+                  className="flex-1 min-h-[44px] py-2.5 rounded-xl bg-amber-100 hover:bg-amber-200 border border-amber-300 font-semibold text-amber-900 text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Flag className="w-3.5 h-3.5 fill-amber-800" />
                   <span>Tinjau Soal Ragu-Ragu</span>
@@ -2081,9 +2576,9 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmModalOpen(false)}
-                  className="flex-1 py-3 rounded-xl border border-slate-300 font-semibold text-slate-700 hover:bg-slate-100 text-xs transition"
+                  className="flex-1 min-h-[44px] py-2.5 rounded-xl border border-slate-300 font-semibold text-slate-700 hover:bg-slate-50 text-xs transition-colors cursor-pointer"
                 >
-                  Batal / Periksa Lagi
+                  Periksa Lagi
                 </button>
               )}
 
@@ -2091,10 +2586,10 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
                 type="button"
                 disabled={!canFinishExam}
                 onClick={handleConfirmFinish}
-                className={`flex-1 py-3 rounded-xl font-bold text-xs transition ${
+                className={`flex-1 min-h-[44px] py-2.5 rounded-xl font-semibold text-xs transition-colors ${
                   canFinishExam
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md shadow-emerald-600/20 cursor-pointer'
-                    : 'bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed'
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
+                    : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                 }`}
               >
                 {canFinishExam

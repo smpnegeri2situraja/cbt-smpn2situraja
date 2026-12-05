@@ -199,6 +199,9 @@ export interface StudentExamSession {
     status: 'NORMAL' | 'SUSPICIOUS' | 'WARNING';
     note: string;
   }[];
+  lastSeenAt?: number;
+  lastSyncedAt?: number;
+  connectionStatus?: 'ONLINE' | 'OFFLINE';
 }
 
 export interface TeacherSubjectAssignment {

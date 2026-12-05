@@ -16,6 +16,8 @@ import {
   sendBroadcastMessage,
   fetchBroadcastMessages,
   fetchSchoolProfile,
+  subscribeRealtimeStream,
+  activateScheduleByProctor,
 } from '../utils/api.ts';
 import { signInWithFirebaseGoogle } from '../firebase.ts';
 import {
@@ -44,6 +46,8 @@ import {
   Check,
   Cloud,
   CloudOff,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import { ProctorProgressChart } from './ProctorProgressChart.tsx';
 
@@ -88,6 +92,8 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   const [sysConfig, setSysConfig] = useState<SystemConfig | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [copiedToken, setCopiedToken] = useState(false);
+  const [activatingSchedule, setActivatingSchedule] = useState(false);
+  const [scheduleActionError, setScheduleActionError] = useState<string | null>(null);
 
   const loadRooms = async () => {
     try {
@@ -188,6 +194,27 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   useEffect(() => {
     loadSessions();
     loadBroadcasts();
+    const unsubStream = subscribeRealtimeStream(
+      {
+        scheduleId: selectedScheduleId || undefined,
+        roomName: roomFilter,
+      },
+      ev => {
+        if (
+          ev.type === 'session_update' ||
+          ev.type === 'session_unlocked' ||
+          ev.type === 'db_update'
+        ) {
+          loadSessions();
+        }
+        if (ev.type === 'broadcast_new') {
+          loadBroadcasts();
+        }
+        if (ev.type === 'schedule_update' || ev.type === 'config_update') {
+          loadSchedulesAndConfig();
+        }
+      }
+    );
     const interval = setInterval(() => {
       loadSessions();
       loadSchedulesAndConfig();
@@ -223,6 +250,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
     window.addEventListener('cbt_config_updated', handleConfigUpdated);
     return () => {
       clearInterval(interval);
+      unsubStream();
       window.removeEventListener('cbt_cloud_updated', handleCloudUpdated);
       window.removeEventListener('cbt_config_updated', handleConfigUpdated);
     };
@@ -263,6 +291,20 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
     }
   };
 
+  const handleActivateScheduleByProctor = async (refreshToken = false) => {
+    if (!selectedScheduleId) return;
+    setActivatingSchedule(true);
+    setScheduleActionError(null);
+    try {
+      await activateScheduleByProctor(selectedScheduleId, refreshToken);
+      await loadSchedulesAndConfig();
+    } catch (err: any) {
+      setScheduleActionError(err?.message || 'Gagal mengaktifkan jadwal atau merilis token.');
+    } finally {
+      setActivatingSchedule(false);
+    }
+  };
+
   // Filter sessions
   const filteredSessions = sessions.filter(s => {
     if (statusFilter !== 'ALL' && s.status !== statusFilter) return false;
@@ -280,6 +322,13 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   // Calculate stats
   const totalStudents = sessions.length;
   const inProgressCount = sessions.filter(s => s.status === 'IN_PROGRESS').length;
+  const onlineLiveCount = sessions.filter(
+    s =>
+      s.status === 'IN_PROGRESS' &&
+      s.connectionStatus !== 'OFFLINE' &&
+      Boolean(s.lastSeenAt) &&
+      nowTick - Number(s.lastSeenAt || 0) <= 45000
+  ).length;
   const lockedCount = sessions.filter(s => s.status === 'LOCKED').length;
   const submittedCount = sessions.filter(s => s.status === 'SUBMITTED').length;
   const totalViolations = sessions.reduce((acc, s) => acc + s.violations.length, 0);
@@ -345,39 +394,36 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   };
 
   return (
-    <div className="max-w-7xl mx-auto px-4 py-8 space-y-6">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
       {/* Header bar */}
-      <div className="bg-white rounded-2xl p-6 text-slate-800 border-2 border-slate-300 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div className="flex items-center space-x-4">
+      <div className="bg-white rounded-2xl p-4 sm:p-5 text-slate-800 border border-slate-200 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
           <img
             src={schoolLogo || sysConfig?.schoolLogo || DEFAULT_SCHOOL_LOGO}
             alt="Logo Sekolah"
-            className="w-14 h-14 rounded-2xl object-contain bg-white border-2 border-slate-300 p-1 shadow-2xs shrink-0"
+            className="w-11 h-11 rounded-xl object-contain bg-white border border-slate-200 p-1 shrink-0"
           />
           <div>
-            <div className="flex items-center space-x-2">
-              <h1 className="text-xl font-black text-slate-900 tracking-tight">Pusat Pengawasan Ruangan (Live Proctor)</h1>
-              <span className="text-xs bg-emerald-100 text-emerald-800 border border-emerald-300 px-2.5 py-0.5 rounded-full font-bold">
-                ● Sesi Live
-              </span>
-            </div>
-            <p className="text-xs text-slate-700 mt-1 font-medium">
-              Pengawas: <b className="text-slate-900 font-bold">{proctor.name}</b> • Kode Ruang:{' '}
-              <b className="text-slate-900 font-bold">{activeRoomMeta?.code || proctor.code || 'ALL'}</b> • Lokasi:{' '}
-              <b className="text-slate-900 font-bold">
+            <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
+              Pusat Pengawasan Ruangan
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5 font-medium">
+              Pengawas: <strong className="text-slate-900">{proctor.name}</strong> · Kode Ruang:{' '}
+              <strong className="text-slate-900 font-mono">{activeRoomMeta?.code || proctor.code || 'ALL'}</strong> · Lokasi:{' '}
+              <strong className="text-slate-900">
                 {roomFilter === 'Semua Ruangan' ? proctor.roomName : roomFilter}
-              </b>
+              </strong>
             </p>
           </div>
         </div>
 
         {/* Filter Selection Controls */}
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
           {/* Schedule Select */}
           <select
             value={selectedScheduleId}
             onChange={e => setSelectedScheduleId(e.target.value)}
-            className="px-3.5 py-2 bg-white border-2 border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 font-bold shadow-2xs cursor-pointer"
+            className="flex-1 md:flex-initial min-h-[40px] px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 font-semibold cursor-pointer"
           >
             {schedules.map(sch => (
               <option key={sch.id} value={sch.id}>
@@ -386,11 +432,11 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
             ))}
           </select>
 
-          {/* Room Filter (terintegrasi Data Ruang Ujian Admin) */}
+          {/* Room Filter */}
           <select
             value={roomFilter}
             onChange={e => setRoomFilter(e.target.value)}
-            className="px-3.5 py-2 bg-white border-2 border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 font-bold shadow-2xs cursor-pointer"
+            className="flex-1 md:flex-initial min-h-[40px] px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 focus:outline-none focus:border-blue-600 font-semibold cursor-pointer"
           >
             {roomOptions.map(r => (
               <option key={r.value} value={r.value}>
@@ -400,13 +446,14 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
           </select>
 
           <button
+            type="button"
             onClick={() => {
               loadRooms();
               loadSchedulesAndConfig();
               loadSessions();
               loadBroadcasts();
             }}
-            className="p-2.5 bg-white hover:bg-slate-100 border-2 border-slate-300 rounded-xl text-slate-800 transition shadow-2xs cursor-pointer"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center bg-white hover:bg-slate-50 border border-slate-300 rounded-xl text-slate-700 transition-colors cursor-pointer"
             title="Refresh Data Ruangan, Token & Sesi"
           >
             <RefreshCw className="w-4 h-4" />
@@ -415,20 +462,19 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
       </div>
 
       {/* Full Online Cloud Firestore Status Strip */}
-      <div className="bg-white rounded-2xl px-4 py-3 border-2 border-slate-200 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
-        <div className="flex items-center space-x-2.5">
+      <div className="bg-white rounded-2xl px-4 py-3 border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+        <div className="flex items-center gap-2.5">
           {cloudSyncState.online && cloudSyncState.staffAuthorized && cloudSyncState.realtimeListenerActive ? (
             <Cloud className="w-4 h-4 text-emerald-600 shrink-0" />
           ) : (
             <CloudOff className="w-4 h-4 text-amber-600 shrink-0" />
           )}
           <div>
-            <span className="font-bold text-slate-900">
-              Koneksi Database Full Online:{' '}
+            <span className="font-semibold text-slate-900">
               {!cloudSyncState.online
                 ? 'Offline (Antrean Lokal Aktif)'
                 : !cloudSyncState.firebaseAuthenticated
-                ? 'Menunggu Hubungan Google Cloud Pengawas'
+                ? 'Server Real-Time Aktif (Tanpa Admin)'
                 : !cloudSyncState.staffAuthorized
                 ? 'Email Google Belum Terdaftar sebagai Pengawas/Admin'
                 : cloudSyncState.state === 'syncing'
@@ -439,20 +485,20 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
               {cloudSyncState.firebaseEmail
                 ? `Akun Cloud: ${cloudSyncState.firebaseEmail}`
                 : proctor.email
-                ? `Email terdaftar: ${proctor.email}`
-                : 'Hubungkan akun Google agar pembukaan kunci sesi & broadcast tersinkron 2-arah ke Firestore.'}
-              {cloudSyncState.pendingCount > 0 && ` • ${cloudSyncState.pendingCount} antrean`}
+                ? `Email terdaftar: ${proctor.email} · Opsional hubungkan Google untuk sinkronisasi Firestore.`
+                : 'Pemantauan ruang, token, & buka kunci langsung aktif via server tanpa menunggu Admin.'}
+              {cloudSyncState.pendingCount > 0 && ` · ${cloudSyncState.pendingCount} antrean`}
             </span>
           </div>
         </div>
 
-        <div className="flex items-center space-x-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           {(!cloudSyncState.firebaseAuthenticated || !cloudSyncState.staffAuthorized) && (
             <button
               type="button"
               disabled={cloudConnecting}
               onClick={handleConnectGoogleCloud}
-              className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer disabled:opacity-60"
+              className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
             >
               <Cloud className="w-3.5 h-3.5" />
               <span>{cloudConnecting ? 'Menghubungkan...' : 'Hubungkan Google Cloud'}</span>
@@ -462,7 +508,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
             <button
               type="button"
               onClick={() => void forceFlushCloudSync()}
-              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center space-x-1.5 transition cursor-pointer"
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Sinkron ({cloudSyncState.pendingCount})</span>
@@ -472,7 +518,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
       </div>
 
       {(cloudConnectError || cloudSyncState.lastError) && (
-        <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-900 font-semibold flex items-center space-x-2">
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
           <span>{cloudConnectError || cloudSyncState.lastError}</span>
         </div>
@@ -481,144 +527,176 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
       {/* Token Ujian Ruangan Card (Hanya Rilis Saat Jadwal Aktif) */}
       {selectedSchedule && (
         selectedSchedule.status === 'active' ? (
-          <div className="bg-gradient-to-r from-indigo-700 via-blue-700 to-indigo-800 rounded-2xl p-5 text-white shadow-md flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border border-indigo-500">
-            <div className="flex items-start space-x-3.5">
-              <div className="w-11 h-11 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
-                <KeyRound className="w-6 h-6 text-amber-300" />
+          <div className="bg-white rounded-2xl p-5 border border-blue-200 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
+                <KeyRound className="w-5 h-5" />
               </div>
               <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-blue-200">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold uppercase tracking-wider text-blue-700">
                     Token Rilis Ujian Aktif
                   </span>
-                  <span className="px-2 py-0.5 rounded-full bg-emerald-400/20 border border-emerald-300/40 text-emerald-200 text-[10px] font-bold">
-                    ● JADWAL AKTIF
+                  <span className="text-slate-300">·</span>
+                  <span className="text-emerald-700 font-semibold">
+                    Jadwal Aktif
                   </span>
                 </div>
-                <div className="text-sm font-bold text-white mt-0.5">
+                <div className="text-sm font-bold text-slate-900 mt-0.5">
                   {selectedSchedule.subjectName} — {selectedSchedule.title}
                 </div>
-                <p className="text-[11px] text-blue-100 mt-0.5">
-                  Sampaikan token ini kepada peserta ruang ujian untuk diinput ulang saat hendak mengerjakan soal.
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Sampaikan token ini kepada peserta ruang ujian untuk diinput saat hendak memulai pengerjaan.
                 </p>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-between md:justify-end">
               {countdownText !== null ? (
-                <div className="px-3.5 py-2 rounded-xl bg-white/10 border border-white/20 text-left">
-                  <div className="text-[10px] text-blue-200 font-semibold">
-                    Berubah otomatis ({sysConfig?.tokenRefreshIntervalMinutes || 15} mnt):
+                <div className="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-left">
+                  <div className="text-[10px] text-slate-500 font-medium">
+                    Ganti otomatis ({sysConfig?.tokenRefreshIntervalMinutes || 15} mnt)
                   </div>
-                  <div className="text-sm font-mono font-black text-amber-300">
-                    ⏳ {countdownText}
+                  <div className="text-sm font-mono font-bold tabular-nums text-blue-700">
+                    {countdownText}
                   </div>
                 </div>
               ) : (
-                <div className="px-3 py-2 rounded-xl bg-white/10 border border-white/20 text-[11px] font-bold text-blue-100">
+                <div className="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-600">
                   Mode Token Manual
                 </div>
               )}
 
-              <div className="flex items-center space-x-2 bg-white text-slate-900 px-4 py-2 rounded-xl shadow-sm">
-                <span className="text-2xl font-mono font-black tracking-widest text-indigo-700 select-all">
+              <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 text-slate-900 px-3.5 py-2 rounded-xl">
+                <span className="text-2xl font-mono font-bold tracking-widest text-blue-700 select-all tabular-nums">
                   {selectedSchedule.token}
                 </span>
                 <button
                   type="button"
                   onClick={() => handleCopyToken(selectedSchedule.token)}
-                  className="p-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 transition cursor-pointer"
+                  className="p-2 rounded-lg bg-white hover:bg-blue-50 border border-slate-200 text-blue-700 transition-colors cursor-pointer"
                   title="Salin Token Ujian"
                 >
                   {copiedToken ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  disabled={activatingSchedule}
+                  onClick={() => handleActivateScheduleByProctor(true)}
+                  className="p-2 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
+                  title="Rilis Token Baru"
+                >
+                  <RefreshCw className={`w-4 h-4 ${activatingSchedule ? 'animate-spin' : ''}`} />
                 </button>
               </div>
             </div>
           </div>
         ) : (
-          <div className="bg-slate-100 rounded-2xl p-4 border-2 border-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-slate-700">
-            <div className="flex items-center space-x-2.5">
-              <Lock className="w-5 h-5 text-slate-500 shrink-0" />
+          <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-slate-700">
+            <div className="flex items-center gap-2.5">
+              <Lock className="w-5 h-5 text-slate-400 shrink-0" />
               <div className="text-xs">
-                <b className="text-slate-900">
+                <strong className="text-slate-900">
                   {selectedSchedule.status === 'finished'
                     ? 'Jadwal Ujian Selesai — Token Dinonaktifkan'
-                    : 'Token Belum Rilis — Menunggu Jadwal Aktif'}
-                </b>
-                <span className="block sm:inline sm:ml-2 text-slate-600">
-                  ({selectedSchedule.subjectName}: {selectedSchedule.startTime} - {selectedSchedule.endTime} WIB)
+                    : selectedSchedule.autoScheduleMode !== false
+                    ? 'Token Belum Rilis — Aktif Otomatis Saat Jadwal Mulai'
+                    : 'Token Belum Rilis — Mode Manual Menunggu Aktivasi'}
+                </strong>
+                <span className="block sm:inline sm:ml-2 text-slate-500">
+                  ({selectedSchedule.subjectName}: {selectedSchedule.date} {selectedSchedule.startTime} – {selectedSchedule.endTime} WIB)
                 </span>
+                {scheduleActionError && (
+                  <span className="block text-rose-700 font-semibold mt-1">{scheduleActionError}</span>
+                )}
               </div>
             </div>
-            <span className="text-[11px] font-bold px-3 py-1 rounded-lg bg-white border border-slate-300 text-slate-600">
-              {selectedSchedule.status === 'finished' ? 'STATUS: SELESAI' : 'STATUS: DRAFT / MENUNGGU'}
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {selectedSchedule.status === 'draft' && (
+                <button
+                  type="button"
+                  disabled={activatingSchedule}
+                  onClick={() => handleActivateScheduleByProctor(false)}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {activatingSchedule ? 'Mengaktifkan...' : 'Aktifkan & Rilis Token'}
+                </button>
+              )}
+              <span className="text-xs font-semibold text-slate-500 px-2">
+                {selectedSchedule.status === 'finished' ? 'Selesai' : 'Menunggu'}
+              </span>
+            </div>
           </div>
         )
       )}
 
       {/* KPI Stats Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
-        <div className="bg-white p-4 rounded-2xl border-2 border-slate-300 shadow-sm">
-          <div className="text-xs text-slate-700 font-bold flex items-center space-x-1.5">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 sm:gap-4">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+          <div className="text-xs text-slate-500 font-medium flex items-center gap-1.5">
             <Users className="w-4 h-4 text-blue-600" />
             <span>Total Siswa</span>
           </div>
-          <div className="text-2xl font-black text-slate-900 mt-1 font-mono">
+          <div className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
             {totalStudents}
           </div>
         </div>
 
-        <div className="bg-white p-4 rounded-2xl border-2 border-slate-300 shadow-sm">
-          <div className="text-xs text-slate-700 font-bold flex items-center space-x-1.5">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+          <div className="text-xs text-slate-500 font-medium flex items-center gap-1.5">
             <Clock className="w-4 h-4 text-amber-600" />
             <span>Sedang Ujian</span>
           </div>
-          <div className="text-2xl font-black text-amber-700 mt-1 font-mono">
-            {inProgressCount}
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="text-2xl font-bold text-amber-700 font-mono tabular-nums">
+              {inProgressCount}
+            </span>
+            <span className="text-[11px] font-semibold text-emerald-700 font-mono tabular-nums">
+              ({onlineLiveCount} Online)
+            </span>
           </div>
         </div>
 
         {/* LOCKED STUDENTS - CRITICAL ALERT */}
         <div
           onClick={() => setStatusFilter('LOCKED')}
-          className={`p-4 rounded-2xl border-2 shadow-sm cursor-pointer transition ${
+          className={`p-4 rounded-2xl shadow-xs cursor-pointer transition-colors ${
             lockedCount > 0
-              ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-400 ring-offset-2 animate-pulse'
-              : 'bg-white border-slate-300 hover:border-slate-400'
+              ? 'bg-rose-50 border border-rose-300 ring-1 ring-rose-300'
+              : 'bg-white border border-slate-200 hover:border-slate-300'
           }`}
         >
-          <div className="text-xs font-black text-rose-700 flex items-center space-x-1.5">
+          <div className="text-xs font-semibold text-rose-700 flex items-center gap-1.5">
             <Lock className="w-4 h-4 text-rose-600" />
-            <span>TERKUNCI (Reset)</span>
+            <span>Terkunci</span>
           </div>
-          <div className="text-2xl font-black text-rose-700 mt-1 font-mono">
+          <div className="text-2xl font-bold text-rose-700 mt-1 font-mono tabular-nums">
             {lockedCount}
           </div>
         </div>
 
-        <div className="bg-white p-4 rounded-2xl border-2 border-slate-300 shadow-sm">
-          <div className="text-xs text-slate-700 font-bold flex items-center space-x-1.5">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+          <div className="text-xs text-slate-500 font-medium flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>Selesai Ujian</span>
+            <span>Selesai</span>
           </div>
-          <div className="text-2xl font-black text-emerald-700 mt-1 font-mono">
+          <div className="text-2xl font-bold text-emerald-700 mt-1 font-mono tabular-nums">
             {submittedCount}
           </div>
         </div>
 
-        <div className="bg-white p-4 rounded-2xl border-2 border-slate-300 shadow-sm">
-          <div className="text-xs text-slate-700 font-bold flex items-center space-x-1.5">
-            <ShieldAlert className="w-4 h-4 text-purple-600" />
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs col-span-2 sm:col-span-1">
+          <div className="text-xs text-slate-500 font-medium flex items-center gap-1.5">
+            <ShieldAlert className="w-4 h-4 text-slate-500" />
             <span>Pelanggaran</span>
           </div>
-          <div className="text-2xl font-black text-purple-700 mt-1 font-mono">
+          <div className="text-2xl font-bold text-slate-900 mt-1 font-mono tabular-nums">
             {totalViolations}
           </div>
         </div>
       </div>
 
-      {/* Exam Progress Visualization (Recharts) */}
+      {/* Exam Progress Visualization */}
       <ProctorProgressChart
         sessions={sessions}
         roomFilter={roomFilter}
@@ -627,43 +705,43 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
       />
 
       {/* Broadcast Box to Room Students */}
-      <div className="bg-white rounded-2xl p-5 border-2 border-slate-300 shadow-sm">
-        <form onSubmit={handleSendBroadcast} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-          <div className="flex items-center space-x-2 text-xs font-bold text-slate-900 shrink-0">
+      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 shadow-xs">
+        <form onSubmit={handleSendBroadcast} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 shrink-0">
             <Radio className="w-4 h-4 text-emerald-600" />
-            <span>Broadcast Ruangan ({roomFilter}):</span>
+            <span>Broadcast ({roomFilter}):</span>
           </div>
           <input
             type="text"
             value={broadcastText}
             onChange={e => setBroadcastText(e.target.value)}
-            placeholder="Ketik instruksi atau pengumuman darurat untuk siswa di ruangan ini..."
-            className="flex-1 px-4 py-2.5 text-xs rounded-xl border-2 border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 font-medium focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100"
+            placeholder="Ketik instruksi atau pengumuman untuk siswa di ruangan ini..."
+            className="flex-1 min-h-[40px] px-3.5 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 font-medium focus:outline-none focus:border-blue-600"
           />
           <button
             type="submit"
             disabled={broadcastSending || !broadcastText.trim()}
-            className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl flex items-center justify-center space-x-1.5 transition shadow-sm cursor-pointer"
+            className="min-h-[40px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Send className="w-3.5 h-3.5" />
             <span>Kirim Pesan</span>
           </button>
         </form>
         {broadcastNotice && (
-          <div className="mt-2.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-300 px-3 py-1.5 rounded-lg font-bold flex items-center space-x-1.5">
+          <div className="mt-2.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-xl font-medium flex items-center gap-1.5">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
             <span>{broadcastNotice}</span>
           </div>
         )}
         {broadcastError && (
-          <div className="mt-2.5 text-xs text-rose-800 bg-rose-50 border border-rose-300 px-3 py-1.5 rounded-lg font-bold flex items-center space-x-1.5">
+          <div className="mt-2.5 text-xs text-rose-800 bg-rose-50 border border-rose-200 px-3 py-2 rounded-xl font-medium flex items-center gap-1.5">
             <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
             <span>{broadcastError}</span>
           </div>
         )}
         {broadcastHistory.length > 0 && (
-          <div className="mt-3 pt-3 border-t border-slate-200 space-y-1.5">
-            <div className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+          <div className="mt-3 pt-3 border-t border-slate-100 space-y-1.5">
+            <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
               Riwayat Broadcast Terkini ({broadcastHistory.slice(0, 3).length})
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
@@ -672,16 +750,16 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
                   key={msg.id}
                   className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[11px]"
                 >
-                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 font-semibold">
-                    <span className="truncate">{msg.senderName || msg.sender || 'Pengawas'} • {msg.roomName}</span>
-                    <span className="font-mono shrink-0">
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 font-medium">
+                    <span className="truncate">{msg.senderName || msg.sender || 'Pengawas'} · {msg.roomName}</span>
+                    <span className="font-mono shrink-0 tabular-nums">
                       {new Date(msg.timestamp || msg.sentAt || Date.now()).toLocaleTimeString('id-ID', {
                         hour: '2-digit',
                         minute: '2-digit',
                       })}
                     </span>
                   </div>
-                  <p className="text-slate-800 font-medium mt-0.5 line-clamp-2">{msg.message}</p>
+                  <p className="text-slate-700 font-medium mt-0.5 line-clamp-2">{msg.message}</p>
                 </div>
               ))}
             </div>
@@ -690,45 +768,49 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
       </div>
 
       {/* Filter Tabs & Search */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
-        <div className="flex items-center space-x-2 text-xs overflow-x-auto w-full sm:w-auto">
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 text-xs overflow-x-auto pb-1 sm:pb-0">
           <button
+            type="button"
             onClick={() => setStatusFilter('ALL')}
-            className={`px-3.5 py-2 rounded-xl font-bold transition cursor-pointer ${
+            className={`min-h-[38px] px-3.5 py-2 rounded-xl font-semibold transition-colors whitespace-nowrap cursor-pointer ${
               statusFilter === 'ALL'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'bg-white text-slate-800 border-2 border-slate-300 hover:bg-slate-100'
+                ? 'bg-blue-600 text-white'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
             }`}
           >
             Semua ({totalStudents})
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('LOCKED')}
-            className={`px-3.5 py-2 rounded-xl font-bold transition flex items-center space-x-1.5 cursor-pointer ${
+            className={`min-h-[38px] px-3.5 py-2 rounded-xl font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
               statusFilter === 'LOCKED'
-                ? 'bg-rose-600 text-white shadow-xs'
-                : 'bg-white text-rose-700 border-2 border-rose-300 hover:bg-rose-50'
+                ? 'bg-rose-600 text-white'
+                : 'bg-white text-rose-700 border border-rose-200 hover:bg-rose-50'
             }`}
           >
             <Lock className="w-3.5 h-3.5" />
             <span>Terkunci ({lockedCount})</span>
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('IN_PROGRESS')}
-            className={`px-3.5 py-2 rounded-xl font-bold transition cursor-pointer ${
+            className={`min-h-[38px] px-3.5 py-2 rounded-xl font-semibold transition-colors whitespace-nowrap cursor-pointer ${
               statusFilter === 'IN_PROGRESS'
-                ? 'bg-amber-600 text-white shadow-xs'
-                : 'bg-white text-amber-800 border-2 border-amber-300 hover:bg-amber-50'
+                ? 'bg-amber-600 text-white'
+                : 'bg-white text-amber-800 border border-amber-200 hover:bg-amber-50'
             }`}
           >
-            Sedang Mengerjakan ({inProgressCount})
+            Mengerjakan ({inProgressCount})
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('SUBMITTED')}
-            className={`px-3.5 py-2 rounded-xl font-bold transition cursor-pointer ${
+            className={`min-h-[38px] px-3.5 py-2 rounded-xl font-semibold transition-colors whitespace-nowrap cursor-pointer ${
               statusFilter === 'SUBMITTED'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'bg-white text-emerald-800 border-2 border-emerald-300 hover:bg-emerald-50'
+                ? 'bg-emerald-600 text-white'
+                : 'bg-white text-emerald-800 border border-emerald-200 hover:bg-emerald-50'
             }`}
           >
             Selesai ({submittedCount})
@@ -736,19 +818,19 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
         </div>
 
         <div className="relative w-full sm:w-72">
-          <Search className="w-4 h-4 absolute left-3.5 top-3 text-slate-500" />
+          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
           <input
             type="text"
             value={searchTerm}
             onChange={e => setSearchTerm(e.target.value)}
             placeholder="Cari nama siswa / NISN..."
-            className="w-full pl-10 pr-4 py-2.5 text-xs rounded-xl border-2 border-slate-300 bg-white text-slate-900 placeholder:text-slate-500 font-semibold focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 shadow-2xs"
+            className="w-full min-h-[40px] pl-10 pr-4 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 font-medium focus:outline-none focus:border-blue-600"
           />
         </div>
       </div>
 
-      {/* Student Sessions Cards Grid (Compact 4-5 Columns) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-5 gap-2.5">
+      {/* Student Sessions Cards Grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-5 gap-3">
         {filteredSessions.map(sess => {
           const isStudentLocked = sess.status === 'LOCKED';
           const answeredCount = Object.keys(sess.answers || {}).length;
@@ -757,66 +839,88 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
           return (
             <div
               key={sess.id}
-              className={`rounded-xl p-3 transition-all flex flex-col justify-between ${
+              className={`rounded-2xl p-3.5 transition-colors flex flex-col justify-between ${
                 isStudentLocked
-                  ? 'bg-rose-50/90 border-2 border-rose-500 shadow-sm ring-1 ring-rose-400/50'
+                  ? 'bg-rose-50/80 border border-rose-300 ring-1 ring-rose-300'
                   : sess.status === 'SUBMITTED'
-                  ? 'bg-emerald-50/40 border border-emerald-300 shadow-2xs'
-                  : 'bg-white border border-slate-300 hover:border-slate-400 shadow-2xs'
+                  ? 'bg-emerald-50/30 border border-emerald-200'
+                  : 'bg-white border border-slate-200 hover:border-slate-300'
               }`}
             >
               <div>
-                {/* Status badge & Room/Class */}
-                <div className="flex items-center justify-between gap-1.5 mb-1.5">
+                {/* Status & Room/Class */}
+                <div className="flex items-center justify-between gap-1.5 mb-2 text-[11px]">
                   <span
-                    className="text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200 truncate"
-                    title={`${sess.roomName} • ${sess.studentClass}`}
+                    className="font-mono font-medium text-slate-500 truncate"
+                    title={`${sess.roomName} · ${sess.studentClass}`}
                   >
-                    {sess.studentClass} • {sess.roomName}
+                    {sess.studentClass} · {sess.roomName}
                   </span>
 
-                  <span
-                    className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md flex items-center space-x-1 shrink-0 ${
-                      isStudentLocked
-                        ? 'bg-rose-600 text-white animate-pulse'
-                        : sess.status === 'SUBMITTED'
-                        ? 'bg-emerald-700 text-white'
-                        : 'bg-amber-500 text-white'
-                    }`}
-                  >
-                    {isStudentLocked && <Lock className="w-2.5 h-2.5" />}
-                    <span>
-                      {sess.status === 'LOCKED'
-                        ? 'TERKUNCI'
-                        : sess.status === 'SUBMITTED'
-                        ? 'SELESAI'
-                        : 'AKTIF'}
+                  <div className="flex items-center gap-1 shrink-0">
+                    {sess.status === 'IN_PROGRESS' && (() => {
+                      const isLiveOnline =
+                        sess.connectionStatus !== 'OFFLINE' &&
+                        Boolean(sess.lastSeenAt) &&
+                        nowTick - Number(sess.lastSeenAt || 0) <= 45000;
+                      return (
+                        <span
+                          title={
+                            isLiveOnline
+                              ? 'Koneksi siswa aktif (real-time)'
+                              : 'Siswa sedang offline — pengerjaan lokal tetap berjalan'
+                          }
+                          className={`text-[10px] font-semibold flex items-center gap-0.5 ${
+                            isLiveOnline ? 'text-emerald-700' : 'text-amber-700'
+                          }`}
+                        >
+                          {isLiveOnline ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+                        </span>
+                      );
+                    })()}
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-lg flex items-center gap-1 ${
+                        isStudentLocked
+                          ? 'bg-rose-600 text-white'
+                          : sess.status === 'SUBMITTED'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border border-amber-200'
+                      }`}
+                    >
+                      {isStudentLocked && <Lock className="w-2.5 h-2.5" />}
+                      <span>
+                        {sess.status === 'LOCKED'
+                          ? 'TERKUNCI'
+                          : sess.status === 'SUBMITTED'
+                          ? 'Selesai'
+                          : 'Aktif'}
+                      </span>
                     </span>
-                  </span>
+                  </div>
                 </div>
 
                 {/* Student Name & NISN */}
                 <h3
-                  className="font-bold text-slate-900 text-xs leading-tight truncate"
+                  className="font-bold text-slate-900 text-xs leading-snug truncate"
                   title={sess.studentName}
                 >
                   {sess.studentName}
                 </h3>
-                <div className="text-[10px] text-slate-500 font-mono mt-0.5 truncate">
-                  NISN: <span className="text-slate-700 font-semibold">{sess.studentNisn}</span>
+                <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 truncate">
+                  NISN {sess.studentNisn}
                 </div>
 
                 {/* Compact Metrics */}
-                <div className="mt-2 space-y-1 text-[11px] bg-slate-50/90 px-2.5 py-1.5 rounded-lg border border-slate-200/80">
+                <div className="mt-2.5 pt-2 border-t border-slate-100 space-y-1 text-[11px] tabular-nums">
                   <div className="flex items-center justify-between text-slate-600">
                     <span>Dijawab</span>
-                    <span className="font-bold text-slate-900 font-mono">{answeredCount} soal</span>
+                    <span className="font-semibold text-slate-900 font-mono">{answeredCount} soal</span>
                   </div>
 
                   <div className="flex items-center justify-between">
                     <span className="text-slate-600">Pelanggaran</span>
                     <span
-                      className={`font-bold font-mono ${
+                      className={`font-semibold font-mono ${
                         violationCount > 0 ? 'text-rose-700' : 'text-emerald-700'
                       }`}
                     >
@@ -825,9 +929,9 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
                   </div>
 
                   {sess.score !== undefined && (
-                    <div className="flex items-center justify-between pt-1 border-t border-slate-200">
+                    <div className="flex items-center justify-between pt-1 border-t border-slate-100">
                       <span className="text-slate-600">Nilai</span>
-                      <span className="font-black text-blue-700 font-mono text-xs">
+                      <span className="font-bold text-blue-700 font-mono text-xs">
                         {sess.gradePercentage}
                       </span>
                     </div>
@@ -835,8 +939,8 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
                 </div>
               </div>
 
-              {/* Compact Action button */}
-              <div className="mt-2.5 pt-2 border-t border-slate-200">
+              {/* Action button */}
+              <div className="mt-3 pt-2 border-t border-slate-100">
                 {isStudentLocked ? (
                   <button
                     type="button"
@@ -844,19 +948,19 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
                       setResetModalSession(sess);
                       setResetReason('Siswa telah diverifikasi & diberi peringatan oleh pengawas ruangan');
                     }}
-                    className="w-full py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] rounded-lg flex items-center justify-center space-x-1 transition shadow-2xs cursor-pointer"
+                    className="w-full min-h-[36px] py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                   >
-                    <Unlock className="w-3 h-3" />
-                    <span>Reset & Buka Kunci</span>
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>Buka Kunci</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setResetModalSession(sess)}
-                    className="w-full py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-800 font-semibold text-[11px] rounded-lg flex items-center justify-center space-x-1 transition cursor-pointer"
+                    className="w-full min-h-[36px] py-1.5 bg-slate-100 hover:bg-slate-200/70 text-slate-700 font-semibold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                   >
-                    <Eye className="w-3 h-3 text-slate-600" />
-                    <span>Detail & Log</span>
+                    <Eye className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Detail &amp; Log</span>
                   </button>
                 )}
               </div>
@@ -866,27 +970,29 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
       </div>
 
       {filteredSessions.length === 0 && (
-        <div className="text-center py-12 bg-white rounded-2xl border-2 border-slate-300 text-slate-700 text-xs font-semibold">
+        <div className="text-center py-12 bg-white rounded-2xl border border-slate-200 text-slate-500 text-xs font-medium">
           Tidak ada data peserta ujian yang sesuai filter.
         </div>
       )}
 
       {/* RESET & VIOLATION DETAILS MODAL */}
       {resetModalSession && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="max-w-lg w-full bg-white rounded-3xl p-6 border-2 border-slate-300 shadow-2xl space-y-5">
-            <div className="flex items-start justify-between pb-3 border-b-2 border-slate-200">
+        <div className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-lg w-full bg-white rounded-2xl p-6 border border-slate-200 shadow-xl space-y-5">
+            <div className="flex items-start justify-between pb-3 border-b border-slate-100">
               <div>
-                <h3 className="text-base font-black text-slate-900 flex items-center space-x-2">
-                  <span>Log Pelanggaran & Reset Siswa</span>
+                <h3 className="text-base font-bold text-slate-900">
+                  Log Pelanggaran &amp; Buka Kunci Siswa
                 </h3>
-                <p className="text-xs text-slate-700 font-medium mt-0.5">
-                  {resetModalSession.studentName} ({resetModalSession.studentClass}) • NISN: <b>{resetModalSession.studentNisn}</b>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {resetModalSession.studentName} ({resetModalSession.studentClass}) · NISN:{' '}
+                  <strong className="font-mono text-slate-700">{resetModalSession.studentNisn}</strong>
                 </p>
               </div>
               <button
+                type="button"
                 onClick={() => setResetModalSession(null)}
-                className="text-slate-500 hover:text-slate-800 text-base font-bold p-1 cursor-pointer"
+                className="text-slate-400 hover:text-slate-700 text-base p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
               >
                 ✕
               </button>
@@ -894,22 +1000,22 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
 
             {/* Violation logs table */}
             <div className="space-y-2">
-              <span className="text-xs font-bold text-slate-900">
-                Riwayat Pelanggaran Terdeteksi:
+              <span className="text-xs font-semibold text-slate-800">
+                Riwayat Pelanggaran Terdeteksi
               </span>
-              <div className="bg-slate-50 p-3 rounded-xl border-2 border-slate-200 max-h-48 overflow-y-auto space-y-2 font-mono text-xs">
+              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 max-h-48 overflow-y-auto space-y-2 font-mono text-xs cbt-scroll">
                 {resetModalSession.violations.length === 0 ? (
-                  <div className="text-emerald-700 text-xs py-2 text-center font-bold">
+                  <div className="text-emerald-700 text-xs py-2 text-center font-medium">
                     ✓ Tidak ada pelanggaran yang tercatat untuk siswa ini.
                   </div>
                 ) : (
                   resetModalSession.violations.map((v, i) => (
                     <div key={v.id || i} className="text-slate-800 border-b border-slate-200 last:border-0 pb-1.5">
-                      <div className="flex items-center space-x-2 text-[11px] text-rose-700 font-bold">
-                        <span>● {v.type}</span>
-                        <span className="text-slate-600 font-semibold">({new Date(v.timestamp).toLocaleTimeString('id-ID')} WIB)</span>
+                      <div className="flex items-center gap-2 text-[11px] text-rose-700 font-semibold">
+                        <span>• {v.type}</span>
+                        <span className="text-slate-500 font-normal">({new Date(v.timestamp).toLocaleTimeString('id-ID')} WIB)</span>
                       </div>
-                      <div className="text-xs text-slate-800 font-medium mt-0.5">
+                      <div className="text-xs text-slate-700 mt-0.5">
                         {v.message}
                       </div>
                     </div>
@@ -920,42 +1026,42 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
 
             {/* Previous Unlocks */}
             {resetModalSession.unlockLog.length > 0 && (
-              <div className="text-xs text-slate-700 font-medium bg-amber-50 border border-amber-200 p-2 rounded-lg">
-                Pernah di-reset sebelumnya: <b>{resetModalSession.unlockLog.length} kali</b> oleh pengawas.
+              <div className="text-xs text-slate-700 bg-amber-50 border border-amber-200 p-2.5 rounded-xl">
+                Pernah di-reset sebelumnya: <strong>{resetModalSession.unlockLog.length} kali</strong> oleh pengawas.
               </div>
             )}
 
             {/* Reset Form */}
-            <div className="space-y-2">
-              <label className="block text-xs font-bold text-slate-900">
-                Catatan Pengawas / Alasan Buka Kunci:
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-800">
+                Catatan Pengawas / Alasan Buka Kunci
               </label>
               <input
                 type="text"
                 value={resetReason}
                 onChange={e => setResetReason(e.target.value)}
                 placeholder="Contoh: Siswa telah diverifikasi / insiden tidak sengaja"
-                className="w-full px-3.5 py-2.5 text-xs rounded-xl border-2 border-slate-300 bg-white text-slate-900 font-semibold focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
+                className="w-full min-h-[42px] px-3.5 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 font-medium focus:outline-none focus:border-blue-600"
               />
             </div>
 
             {/* Reset Error */}
             {resetError && (
-              <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-900 font-semibold flex items-center space-x-2">
+              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                 <span>{resetError}</span>
               </div>
             )}
 
             {/* Actions */}
-            <div className="flex space-x-3 pt-2">
+            <div className="flex gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={() => {
                   setResetError(null);
                   setResetModalSession(null);
                 }}
-                className="flex-1 py-2.5 rounded-xl border-2 border-slate-300 text-slate-800 font-bold text-xs hover:bg-slate-100 transition cursor-pointer"
+                className="flex-1 min-h-[42px] py-2 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 transition-colors cursor-pointer"
               >
                 Tutup
               </button>
@@ -964,10 +1070,10 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
                 type="button"
                 disabled={resetting}
                 onClick={handleResetStudent}
-                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center space-x-1.5 transition shadow-sm disabled:opacity-50 cursor-pointer"
+                className="flex-1 min-h-[42px] py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 cursor-pointer"
               >
                 <Unlock className="w-4 h-4" />
-                <span>{resetting ? 'Membuka...' : 'Buka Kunci Sesi Siswa'}</span>
+                <span>{resetting ? 'Membuka...' : 'Buka Kunci Sesi'}</span>
               </button>
             </div>
           </div>

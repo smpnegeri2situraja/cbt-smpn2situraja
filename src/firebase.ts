@@ -1,14 +1,47 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  browserLocalPersistence,
+  setPersistence,
   signOut,
   onAuthStateChanged,
   User,
 } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+import {
+  Firestore,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
+  doc,
+  getDocFromServer,
+} from 'firebase/firestore';
+import rawFirebaseConfig from '../firebase-applet-config.json';
+
+export const AUTHORIZED_VERCEL_DOMAIN = 'cbt-smpn2situraja.vercel.app';
+
+const envMeta = (typeof import.meta !== 'undefined' && (import.meta as any).env) || {};
+
+const firebaseConfig = {
+  projectId: String(envMeta.VITE_FIREBASE_PROJECT_ID || rawFirebaseConfig.projectId || '').trim(),
+  appId: String(envMeta.VITE_FIREBASE_APP_ID || rawFirebaseConfig.appId || '').trim(),
+  apiKey: String(envMeta.VITE_FIREBASE_API_KEY || rawFirebaseConfig.apiKey || '').trim(),
+  authDomain: String(envMeta.VITE_FIREBASE_AUTH_DOMAIN || rawFirebaseConfig.authDomain || '').trim(),
+  firestoreDatabaseId: String(
+    envMeta.VITE_FIREBASE_DATABASE_ID || rawFirebaseConfig.firestoreDatabaseId || '(default)'
+  ).trim(),
+  storageBucket: String(
+    envMeta.VITE_FIREBASE_STORAGE_BUCKET || rawFirebaseConfig.storageBucket || ''
+  ).trim(),
+  messagingSenderId: String(
+    envMeta.VITE_FIREBASE_MESSAGING_SENDER_ID || rawFirebaseConfig.messagingSenderId || ''
+  ).trim(),
+};
 
 export enum OperationType {
   CREATE = 'create',
@@ -36,9 +69,42 @@ export interface FirestoreErrorInfo {
   };
 }
 
+function initFirestoreClient(firebaseApp: FirebaseApp, databaseId: string): Firestore {
+  const targetDbId = databaseId && databaseId !== '(default)' ? databaseId : undefined;
+  try {
+    return initializeFirestore(
+      firebaseApp,
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      targetDbId
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        firebaseApp,
+        {
+          experimentalAutoDetectLongPolling: true,
+          localCache: memoryLocalCache(),
+        },
+        targetDbId
+      );
+    } catch {
+      return targetDbId ? getFirestore(firebaseApp, targetDbId) : getFirestore(firebaseApp);
+    }
+  }
+}
+
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initFirestoreClient(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+if (typeof window !== 'undefined') {
+  void setPersistence(auth, browserLocalPersistence).catch(() => {});
+}
 
 export const firebaseConfigMeta = {
   projectId: firebaseConfig.projectId,
@@ -48,6 +114,49 @@ export const firebaseConfigMeta = {
   storageBucket: firebaseConfig.storageBucket,
   apiKey: firebaseConfig.apiKey,
 };
+
+export function getFirebaseDomainDiagnostics() {
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+  const isVercelHost =
+    currentHost === AUTHORIZED_VERCEL_DOMAIN || currentHost.endsWith('.vercel.app');
+  const projectId = firebaseConfig.projectId || 'folkloric-plateau-ppthm';
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+
+  return {
+    currentHost,
+    isVercelHost,
+    expectedVercelHost: AUTHORIZED_VERCEL_DOMAIN,
+    authDomain: firebaseConfig.authDomain,
+    projectId,
+    databaseId,
+    firebaseConsoleAuthUrl: `https://console.firebase.google.com/project/${projectId}/authentication/settings`,
+    firebaseConsoleFirestoreUrl: `https://console.firebase.google.com/project/${projectId}/firestore/databases/${encodeURIComponent(databaseId)}/data`,
+  };
+}
+
+export function formatFirebaseAuthError(error: unknown, fallback = 'Autentikasi Google gagal'): string {
+  const code = String((error as any)?.code || '');
+  const raw = error instanceof Error ? error.message : String(error || '');
+  const diag = getFirebaseDomainDiagnostics();
+
+  if (code === 'auth/unauthorized-domain' || raw.includes('auth/unauthorized-domain')) {
+    const activeDomain = diag.currentHost || diag.expectedVercelHost;
+    return `Domain "${activeDomain}" belum didaftarkan di Authorized Domains Firebase Authentication. Buka Firebase Console (${diag.projectId}) → Authentication → Settings → Authorized domains, lalu tambahkan "${activeDomain}".`;
+  }
+  if (code === 'auth/popup-blocked' || raw.includes('auth/popup-blocked')) {
+    return 'Jendela popup Google diblokir oleh peramban. Izinkan popup untuk situs ini atau coba klik ulang.';
+  }
+  if (code === 'auth/popup-closed-by-user' || raw.includes('auth/popup-closed-by-user')) {
+    return 'Popup login Google ditutup sebelum proses selesai.';
+  }
+  if (code === 'auth/network-request-failed' || raw.includes('network-request-failed')) {
+    return 'Gagal menghubungi server autentikasi Google/Firebase. Periksa koneksi internet Anda.';
+  }
+  if (raw.toLowerCase().includes('the client is offline')) {
+    return `Klien Firestore (${diag.projectId}) tidak dapat menjangkau server cloud. Periksa koneksi internet atau konfigurasi domain.`;
+  }
+  return raw || fallback;
+}
 
 export function handleFirestoreError(
   error: unknown,
@@ -105,14 +214,34 @@ export async function testFirestoreConnection(): Promise<{
 }
 
 // Startup connection validation
-void testFirestoreConnection();
+if (typeof window !== 'undefined') {
+  void testFirestoreConnection();
+}
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export async function signInWithFirebaseGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (code === 'auth/popup-blocked') {
+      await signInWithRedirect(auth, googleProvider);
+      throw new Error('Popup diblokir, mengalihkan ke halaman login Google...');
+    }
+    throw err;
+  }
+}
+
+export async function consumeFirebaseRedirectResult(): Promise<User | null> {
+  try {
+    const res = await getRedirectResult(auth);
+    return res?.user ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {

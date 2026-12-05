@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import {
+import { fileURLToPath } from 'url';
+import type {
   SystemConfig,
   SchoolProfile,
   ExamRoom,
@@ -34,6 +35,20 @@ import {
   generateInitialSessions,
 } from './defaultData.ts';
 
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const IS_SERVERLESS = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+function resolveExistingFile(candidates: string[]): string | null {
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // Ignore probe error
+    }
+  }
+  return null;
+}
+
 function loadProvisionedFirebaseConfig(): {
   projectId?: string;
   firestoreDatabaseId?: string;
@@ -41,8 +56,11 @@ function loadProvisionedFirebaseConfig(): {
   authDomain?: string;
 } | null {
   try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
+    const cfgPath = resolveExistingFile([
+      path.resolve(process.cwd(), 'firebase-applet-config.json'),
+      path.resolve(SERVER_DIR, '../../firebase-applet-config.json'),
+    ]);
+    if (cfgPath) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
       if (parsed && parsed.projectId && parsed.projectId !== 'remixed-project-id') {
         return parsed;
@@ -50,6 +68,14 @@ function loadProvisionedFirebaseConfig(): {
     }
   } catch {
     // Ignore read errors
+  }
+  if (process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID) {
+    return {
+      projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID,
+      firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)',
+      apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || '',
+      authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || '',
+    };
   }
   return null;
 }
@@ -127,10 +153,35 @@ interface DatabaseSchema {
   broadcasts?: BroadcastMessage[];
   dbConfig?: DatabaseConnectionConfig;
   adminAccount?: AdminAccountRecord;
+  authSecret?: string;
 }
 
-const DB_DIR = path.resolve(process.cwd(), 'data');
-const DB_FILE = path.join(DB_DIR, 'cbt_db.json');
+const SEED_DB_DIR = path.resolve(process.cwd(), 'data');
+const SEED_DB_FILE_CANDIDATES = [
+  path.join(SEED_DB_DIR, 'cbt_db.json'),
+  path.resolve(SERVER_DIR, '../../data/cbt_db.json'),
+];
+const TMP_DB_DIR = '/tmp/cbt-smartguard';
+const TMP_DB_FILE = path.join(TMP_DB_DIR, 'cbt_db.json');
+let activeDbDir = IS_SERVERLESS ? TMP_DB_DIR : SEED_DB_DIR;
+let activeDbFile = IS_SERVERLESS ? TMP_DB_FILE : SEED_DB_FILE_CANDIDATES[0];
+
+export interface RealtimeDbEvent {
+  type:
+    | 'session_update'
+    | 'session_unlocked'
+    | 'session_reset'
+    | 'schedule_update'
+    | 'broadcast_new'
+    | 'config_update'
+    | 'db_update';
+  scope: string;
+  revision: number;
+  timestamp: number;
+  sessionId?: string;
+  scheduleId?: string;
+  roomName?: string;
+}
 
 class Database {
   private data: DatabaseSchema;
@@ -138,15 +189,45 @@ class Database {
   private localMutationRevision = 1;
   private dirtyScopes = new Set<string>();
   private lastMutationAt = Date.now();
+  private realtimeListeners = new Set<(event: RealtimeDbEvent) => void>();
+  private recentlyResetSessions = new Map<string, { resetAt: number; resetBy: string; reason: string }>();
+  private autoScheduleTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor() {
     this.data = this.loadData();
+    this.startAutoScheduleTicker();
+  }
+
+  private startAutoScheduleTicker() {
+    if (this.autoScheduleTimer) return;
+    // Evaluate schedule windows & automatic token rotation immediately and every 10s
+    // so exams open/close and issue tokens on schedule even when no Admin is logged in.
+    try {
+      this.getSchedules();
+    } catch {
+      // Ignore startup evaluation errors
+    }
+    if (IS_SERVERLESS) return;
+    this.autoScheduleTimer = setInterval(() => {
+      try {
+        this.getSchedules();
+      } catch (err) {
+        console.warn('Auto-schedule tick error:', err);
+      }
+    }, 10_000);
+    if (typeof this.autoScheduleTimer.unref === 'function') {
+      this.autoScheduleTimer.unref();
+    }
   }
 
   private loadData(): DatabaseSchema {
     try {
-      if (fs.existsSync(DB_FILE)) {
-        const raw = fs.readFileSync(DB_FILE, 'utf-8');
+      const existingPath = resolveExistingFile([
+        activeDbFile,
+        ...SEED_DB_FILE_CANDIDATES,
+      ]);
+      if (existingPath) {
+        const raw = fs.readFileSync(existingPath, 'utf-8');
         const parsed = JSON.parse(raw);
         // Ensure all required tables and rich questions exist
         if (parsed.students && parsed.students.length > 0 && parsed.questions && parsed.questions.some((q: any) => q.type === 'menjodohkan')) {
@@ -224,20 +305,87 @@ class Database {
 
   private saveData(data: DatabaseSchema) {
     try {
-      if (!fs.existsSync(DB_DIR)) {
-        fs.mkdirSync(DB_DIR, { recursive: true });
+      if (!fs.existsSync(activeDbDir)) {
+        fs.mkdirSync(activeDbDir, { recursive: true });
       }
-      fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
-    } catch (err) {
+      fs.writeFileSync(activeDbFile, JSON.stringify(data, null, 2), 'utf-8');
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if ((code === 'EROFS' || code === 'EACCES' || code === 'EPERM') && activeDbFile !== TMP_DB_FILE) {
+        try {
+          activeDbDir = TMP_DB_DIR;
+          activeDbFile = TMP_DB_FILE;
+          if (!fs.existsSync(activeDbDir)) {
+            fs.mkdirSync(activeDbDir, { recursive: true });
+          }
+          fs.writeFileSync(activeDbFile, JSON.stringify(data, null, 2), 'utf-8');
+          return;
+        } catch (tmpErr) {
+          console.error('Failed to write fallback db file:', tmpErr);
+        }
+      }
       console.error('Failed to write db file:', err);
     }
   }
 
-  public persist(scope = 'all') {
+  public subscribeRealtimeEvents(listener: (event: RealtimeDbEvent) => void): () => void {
+    this.realtimeListeners.add(listener);
+    return () => {
+      this.realtimeListeners.delete(listener);
+    };
+  }
+
+  public emitRealtimeEvent(
+    type: RealtimeDbEvent['type'],
+    scope = 'all',
+    meta?: { sessionId?: string; scheduleId?: string; roomName?: string }
+  ) {
+    const evt: RealtimeDbEvent = {
+      type,
+      scope,
+      revision: this.localMutationRevision,
+      timestamp: Date.now(),
+      ...meta,
+    };
+    this.realtimeListeners.forEach(fn => {
+      try {
+        fn(evt);
+      } catch {
+        // Ignore stale SSE subscriber
+      }
+    });
+  }
+
+  public persist(
+    scope = 'all',
+    eventMeta?: {
+      type?: RealtimeDbEvent['type'];
+      sessionId?: string;
+      scheduleId?: string;
+      roomName?: string;
+    }
+  ) {
     this.localMutationRevision += 1;
     this.lastMutationAt = Date.now();
     this.dirtyScopes.add(scope);
     this.saveData(this.data);
+
+    const inferredType: RealtimeDbEvent['type'] =
+      eventMeta?.type ||
+      (scope === 'sessions'
+        ? 'session_update'
+        : scope === 'broadcasts'
+        ? 'broadcast_new'
+        : scope === 'schedules'
+        ? 'schedule_update'
+        : scope === 'config'
+        ? 'config_update'
+        : 'db_update');
+    this.emitRealtimeEvent(inferredType, scope, {
+      sessionId: eventMeta?.sessionId,
+      scheduleId: eventMeta?.scheduleId,
+      roomName: eventMeta?.roomName,
+    });
   }
 
   public getMutationRevisionState(): {
@@ -366,6 +514,75 @@ class Database {
     }
     this.persist('broadcasts');
     return msg;
+  }
+
+  private getAuthSecret(): string {
+    const envSecret = String(process.env.CBT_AUTH_SECRET || '').trim();
+    if (envSecret.length >= 16) {
+      return envSecret;
+    }
+    if (!this.data.authSecret || typeof this.data.authSecret !== 'string' || this.data.authSecret.length < 32) {
+      this.data.authSecret = crypto.randomBytes(32).toString('hex');
+      this.saveData(this.data);
+    }
+    return this.data.authSecret;
+  }
+
+  public issueStaffAuthToken(
+    role: 'admin' | 'guru' | 'pengawas',
+    userId: string,
+    sub?: string
+  ): string {
+    const now = Date.now();
+    const payload = {
+      role,
+      userId: String(userId || '').slice(0, 128),
+      sub: sub ? String(sub).slice(0, 160) : undefined,
+      iat: now,
+      exp: now + 1000 * 60 * 60 * 24, // 24 hours
+    };
+    const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', this.getAuthSecret())
+      .update(encodedPayload)
+      .digest('base64url');
+    return `${encodedPayload}.${sig}`;
+  }
+
+  public verifyStaffAuthToken(
+    token: string
+  ): { role: 'admin' | 'guru' | 'pengawas'; userId: string; sub?: string } | null {
+    const parts = String(token || '').trim().split('.');
+    if (parts.length !== 2) return null;
+    const [encodedPayload, sig] = parts;
+    if (!encodedPayload || !sig) return null;
+    try {
+      const expectedSig = crypto
+        .createHmac('sha256', this.getAuthSecret())
+        .update(encodedPayload)
+        .digest('base64url');
+      const sigBuf = Buffer.from(sig, 'utf-8');
+      const expectedBuf = Buffer.from(expectedSig, 'utf-8');
+      if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+        return null;
+      }
+      const parsed = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf-8'));
+      if (
+        !parsed ||
+        !['admin', 'guru', 'pengawas'].includes(parsed.role) ||
+        typeof parsed.exp !== 'number' ||
+        parsed.exp <= Date.now()
+      ) {
+        return null;
+      }
+      return {
+        role: parsed.role,
+        userId: String(parsed.userId || ''),
+        sub: typeof parsed.sub === 'string' ? parsed.sub : undefined,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private hashAdminPassword(password: string): string {
@@ -789,19 +1006,22 @@ class Database {
       ];
     }
 
-    // Enforce schedule rule when switching between Session System (Manual) vs Automatic Schedule
+    // Keep schedules synchronized when switching between Session System vs Automatic Schedule
+    // without disabling scheduled automatic execution unless manually opted out
     if (patch.useSessionSystem !== undefined) {
       const isManualBySession = Boolean(patch.useSessionSystem);
-      this.data.schedules.forEach(sch => {
-        sch.autoScheduleMode = !isManualBySession;
-      });
+      if (!isManualBySession) {
+        this.data.schedules.forEach(sch => {
+          if (sch.autoScheduleMode === undefined) {
+            sch.autoScheduleMode = true;
+          }
+        });
+      }
     }
 
     this.persist();
-    // Immediately synchronize schedule states & tokens if switched to automatic mode
-    if (patch.useSessionSystem === false) {
-      this.getSchedules();
-    }
+    // Immediately synchronize schedule states & tokens
+    this.getSchedules();
     return this.data.config;
   }
 
@@ -1002,11 +1222,15 @@ class Database {
 
   public findStudentByLogin(identifier: string, pass: string): Student | undefined {
     const cleanId = identifier.trim().toLowerCase();
-    return this.data.students.find(
-      s =>
-        (s.nisn === cleanId || s.noPeserta.toLowerCase() === cleanId) &&
-        (s.password === pass || pass === '123' || !s.password)
-    );
+    const cleanPass = pass.trim();
+    return this.data.students.find(s => {
+      const idMatch =
+        (s.nisn || '').trim().toLowerCase() === cleanId ||
+        (s.noPeserta || '').trim().toLowerCase() === cleanId;
+      if (!idMatch) return false;
+      const expectedPass = s.password && String(s.password).trim() ? String(s.password).trim() : '123';
+      return cleanPass === expectedPass;
+    });
   }
 
   public addStudent(student: Student): Student {
@@ -1285,18 +1509,27 @@ class Database {
 
     const nowMs = Date.now();
     let hasChanges = false;
+    const sessionShifts = Array.isArray(this.data.config?.sessionSchedules)
+      ? this.data.config.sessionSchedules
+      : [];
 
-    // 1. Evaluate schedules whose automatic timing mode applies:
-    //    - When global mode is Jadwal Otomatis (!useSessionSystem) and not opted out
-    //    - Or when an individual schedule explicitly enables autoScheduleMode === true
+    // 1. Evaluate schedules automatically against scheduled date/time windows
+    //    so exams start, rotate tokens, and finish on schedule without waiting for Admin login:
+    //    - Applies whenever autoScheduleMode !== false (or when global auto mode !useSessionSystem applies, or shift is Sesi 0)
     this.data.schedules.forEach(sch => {
       const shouldAutoEvaluate =
-        (!useSessionSystem && sch.autoScheduleMode !== false) || sch.autoScheduleMode === true;
+        sch.autoScheduleMode !== false || !useSessionSystem || sch.sessionShift === 'Sesi 0';
 
-      if (shouldAutoEvaluate && sch.date && sch.startTime && sch.endTime) {
-        const startMs = this.parseScheduleTimestampMs(sch.date, sch.startTime, tzOffsetMinutes);
+      if (shouldAutoEvaluate && sch.date) {
+        const matchedShift =
+          useSessionSystem && sch.sessionShift && sch.sessionShift !== 'Sesi 0'
+            ? sessionShifts.find(ss => ss.sessionKey === sch.sessionShift)
+            : undefined;
+        const effectiveStartTime = sch.startTime || matchedShift?.startTime || '07:30';
+        const effectiveEndTime = sch.endTime || matchedShift?.endTime || '09:30';
+        const startMs = this.parseScheduleTimestampMs(sch.date, effectiveStartTime, tzOffsetMinutes);
         const endDateStr = sch.endDate || sch.date;
-        const endMs = this.parseScheduleTimestampMs(endDateStr, sch.endTime, tzOffsetMinutes);
+        const endMs = this.parseScheduleTimestampMs(endDateStr, effectiveEndTime, tzOffsetMinutes);
 
         if (startMs !== null && endMs !== null) {
           let calculatedStatus: 'draft' | 'active' | 'finished' = sch.status;
@@ -1355,7 +1588,7 @@ class Database {
     }
 
     if (hasChanges) {
-      this.persist();
+      this.persist('schedules');
     }
 
     return this.data.schedules;
@@ -1373,7 +1606,7 @@ class Database {
       token: sch.token && String(sch.token).trim() ? String(sch.token).trim().toUpperCase() : this.generateTokenCode(),
     };
     this.data.schedules.push(nextSch);
-    this.persist();
+    this.persist('schedules', { scheduleId: nextSch.id });
     this.getSchedules();
     return this.data.schedules.find(s => s.id === nextSch.id) || nextSch;
   }
@@ -1414,7 +1647,7 @@ class Database {
       }
 
       this.data.schedules[idx] = next;
-      this.persist();
+      this.persist('schedules', { scheduleId: next.id });
       this.getSchedules();
       return this.data.schedules.find(s => s.id === id) || next;
     }
@@ -1425,10 +1658,35 @@ class Database {
     const before = this.data.schedules.length;
     this.data.schedules = this.data.schedules.filter(s => s.id !== id);
     if (this.data.schedules.length !== before) {
-      this.persist();
+      this.persist('schedules', { scheduleId: id });
       return true;
     }
     return false;
+  }
+
+  public activateScheduleByStaff(id: string, refreshToken = false): ExamSchedule | null {
+    const idx = this.data.schedules.findIndex(s => s.id === id);
+    if (idx < 0) return null;
+    const prev = this.data.schedules[idx];
+    const nextToken =
+      refreshToken || prev.status !== 'active' || !prev.token
+        ? this.generateTokenCode(prev.token)
+        : prev.token.trim().toUpperCase();
+    const updated: ExamSchedule = {
+      ...prev,
+      status: 'active',
+      token: nextToken,
+    };
+    this.data.schedules[idx] = updated;
+    const intervalMin = Math.max(
+      1,
+      Math.min(240, Number(this.data.config?.tokenRefreshIntervalMinutes) || 15)
+    );
+    if (this.data.config?.tokenAutoRotate !== false) {
+      this.data.config.tokenNextChangeAt = Date.now() + intervalMin * 60_000;
+    }
+    this.persist('schedules', { scheduleId: updated.id });
+    return updated;
   }
 
   // Exam Sessions & Anti-cheat
@@ -1524,11 +1782,100 @@ class Database {
     return this.data.sessions.find(s => s.studentId === studentId && s.scheduleId === scheduleId);
   }
 
+  public validateStudentExamAccess(
+    student: Student,
+    schedule: ExamSchedule,
+    existingSession?: StudentExamSession
+  ): { allowed: boolean; statusCode: number; error?: string } {
+    if (existingSession) {
+      if (existingSession.status === 'SUBMITTED') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          error: 'Anda sudah menyelesaikan dan mengumpulkan ujian untuk jadwal ini.',
+        };
+      }
+      if (existingSession.status === 'DISQUALIFIED') {
+        return {
+          allowed: false,
+          statusCode: 403,
+          error: 'Sesi ujian Anda didiskualifikasi oleh Administrator/Pengawas.',
+        };
+      }
+    }
+
+    if (schedule.status === 'finished') {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: 'Jadwal ujian ini sudah berakhir / ditutup sesuai jadwal Admin.',
+      };
+    }
+
+    if (schedule.status !== 'active') {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: `Jadwal ujian belum aktif (dibuka pada ${schedule.date} pukul ${schedule.startTime} - ${schedule.endTime} WIB).`,
+      };
+    }
+
+    // Class / gradeLevel boundary enforcement
+    const studentClassNorm = String(student.classRoom || '').trim().toLowerCase();
+    const targetClasses = Array.isArray(schedule.targetClasses)
+      ? schedule.targetClasses.map(c => String(c || '').trim()).filter(Boolean)
+      : [];
+
+    if (targetClasses.length > 0 && !targetClasses.some(c => c.toLowerCase() === 'semua kelas')) {
+      const classAllowed = targetClasses.some(c => c.toLowerCase() === studentClassNorm);
+      if (!classAllowed) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          error: `Jadwal ujian ini hanya untuk rombel ${targetClasses.join(', ')}. Kelas Anda terdaftar sebagai ${student.classRoom || '-'}.`,
+        };
+      }
+    } else if (
+      schedule.gradeLevel &&
+      !['semua tingkat', 'semua kelas'].includes(schedule.gradeLevel.trim().toLowerCase())
+    ) {
+      const gradeDigits = schedule.gradeLevel.replace(/\D/g, '');
+      const studentDigits = studentClassNorm.replace(/\D/g, '');
+      if (gradeDigits && studentDigits && !studentDigits.startsWith(gradeDigits)) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          error: `Jadwal ujian ini khusus untuk ${schedule.gradeLevel}, sedangkan kelas Anda adalah ${student.classRoom || '-'}.`,
+        };
+      }
+    }
+
+    // Session shift boundary when manual Session System is enabled
+    const config = this.getConfig();
+    if (
+      config.useSessionSystem &&
+      schedule.autoScheduleMode !== true &&
+      schedule.sessionShift &&
+      schedule.sessionShift !== 'Sesi 0' &&
+      student.sessionShift &&
+      student.sessionShift !== 'Sesi 0' &&
+      schedule.sessionShift !== student.sessionShift
+    ) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: `Jadwal ini dikhususkan untuk ${schedule.sessionShift}. Akun Anda terdaftar pada ${student.sessionShift}.`,
+      };
+    }
+
+    return { allowed: true, statusCode: 200 };
+  }
+
   public createOrResumeSession(student: Student, schedule: ExamSchedule): StudentExamSession {
     let session = this.getStudentActiveSession(student.id, schedule.id);
+    const now = Date.now();
 
     if (!session) {
-      const now = Date.now();
       session = {
         id: `sess-${student.id}-${schedule.id}`,
         scheduleId: schedule.id,
@@ -1547,11 +1894,49 @@ class Database {
         lockCount: 0,
         unlockLog: [],
         aiSnapshots: [],
+        lastSeenAt: now,
+        lastSyncedAt: now,
+        connectionStatus: 'ONLINE',
       };
+      this.recentlyResetSessions.delete(session.id);
       this.data.sessions.push(session);
-      this.persist('sessions');
+      this.persist('sessions', {
+        type: 'session_update',
+        sessionId: session.id,
+        scheduleId: schedule.id,
+        roomName: session.roomName,
+      });
+    } else {
+      this.recentlyResetSessions.delete(session.id);
+      session.lastSeenAt = now;
+      session.connectionStatus = 'ONLINE';
+      this.persist('sessions', {
+        type: 'session_update',
+        sessionId: session.id,
+        scheduleId: session.scheduleId,
+        roomName: session.roomName,
+      });
     }
 
+    return session;
+  }
+
+  public touchSessionHeartbeat(sessionId: string): StudentExamSession | null {
+    const session = this.getSessionById(sessionId);
+    if (!session) return null;
+    const now = Date.now();
+    const wasOffline = session.connectionStatus !== 'ONLINE' || !session.lastSeenAt || now - session.lastSeenAt > 30_000;
+    session.lastSeenAt = now;
+    session.connectionStatus = 'ONLINE';
+    const lockState = this.getSessionFinishLockState(session, now);
+    session.remainingSeconds = lockState.durationRemainingSeconds;
+    if (wasOffline) {
+      this.emitRealtimeEvent('session_update', 'sessions', {
+        sessionId: session.id,
+        scheduleId: session.scheduleId,
+        roomName: session.roomName,
+      });
+    }
     return session;
   }
 
@@ -1566,9 +1951,20 @@ class Database {
       return null;
     }
 
+    const now = Date.now();
+    if (!session.answers || typeof session.answers !== 'object') session.answers = {};
+    if (!session.doubtfulAnswers || typeof session.doubtfulAnswers !== 'object') session.doubtfulAnswers = {};
     session.answers[questionId] = answer;
     session.doubtfulAnswers[questionId] = isDoubtful;
-    this.persist('sessions');
+    session.lastSeenAt = now;
+    session.lastSyncedAt = now;
+    session.connectionStatus = 'ONLINE';
+    this.persist('sessions', {
+      type: 'session_update',
+      sessionId: session.id,
+      scheduleId: session.scheduleId,
+      roomName: session.roomName,
+    });
     return session;
   }
 
@@ -1578,11 +1974,18 @@ class Database {
       answers?: Record<string, any>;
       doubtfulAnswers?: Record<string, boolean>;
       remainingSeconds?: number;
+      violations?: ViolationRecord[];
     }
   ): StudentExamSession | null {
     const session = this.getSessionById(sessionId);
-    if (!session || session.status === 'SUBMITTED' || session.status === 'DISQUALIFIED') {
+    if (!session || session.status === 'DISQUALIFIED') {
       return null;
+    }
+    // If already submitted previously, allow idempotent ack without mutating final submitted answers unless reopening
+    if (session.status === 'SUBMITTED') {
+      session.lastSeenAt = Date.now();
+      session.connectionStatus = 'ONLINE';
+      return session;
     }
 
     if (payload.answers && typeof payload.answers === 'object' && !Array.isArray(payload.answers)) {
@@ -1607,16 +2010,49 @@ class Database {
       }
     }
 
-    const lockState = this.getSessionFinishLockState(session, Date.now());
-    session.remainingSeconds = lockState.durationRemainingSeconds;
+    // Merge offline queued violations safely (deduplicated by violation id)
+    if (Array.isArray(payload.violations) && payload.violations.length > 0) {
+      if (!Array.isArray(session.violations)) session.violations = [];
+      const existingIds = new Set(session.violations.map(v => v.id));
+      for (const v of payload.violations) {
+        if (!v || !v.type) continue;
+        const vId = v.id && typeof v.id === 'string' ? v.id : `viol-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        if (existingIds.has(vId)) continue;
+        existingIds.add(vId);
+        session.violations.push({
+          id: vId,
+          type: v.type,
+          message: String(v.message || 'Pelanggaran terdeteksi saat mode offline'),
+          timestamp: typeof v.timestamp === 'number' && Number.isFinite(v.timestamp) ? v.timestamp : Date.now(),
+          snapshotUrl: v.snapshotUrl,
+        });
+      }
+      const maxAllowed = this.data.config.maxViolations;
+      if (session.violations.length >= maxAllowed && session.status === 'IN_PROGRESS') {
+        session.status = 'LOCKED';
+        session.lockCount = (session.lockCount || 0) + 1;
+      }
+    }
 
-    this.persist('sessions');
+    const now = Date.now();
+    const lockState = this.getSessionFinishLockState(session, now);
+    session.remainingSeconds = lockState.durationRemainingSeconds;
+    session.lastSeenAt = now;
+    session.lastSyncedAt = now;
+    session.connectionStatus = 'ONLINE';
+
+    this.persist('sessions', {
+      type: 'session_update',
+      sessionId: session.id,
+      scheduleId: session.scheduleId,
+      roomName: session.roomName,
+    });
     return session;
   }
 
   public recordViolation(
     sessionId: string,
-    violation: Omit<ViolationRecord, 'id' | 'timestamp'> & { snapshotUrl?: string }
+    violation: Omit<ViolationRecord, 'id' | 'timestamp'> & { id?: string; timestamp?: number; snapshotUrl?: string }
   ): {
     session: StudentExamSession;
     isLocked: boolean;
@@ -1626,26 +2062,44 @@ class Database {
       throw new Error('Sesi ujian tidak ditemukan');
     }
 
-    const newRecord: ViolationRecord = {
-      id: `viol-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      type: violation.type,
-      message: violation.message,
-      timestamp: Date.now(),
-      snapshotUrl: violation.snapshotUrl,
-    };
+    const now = Date.now();
+    const recordId =
+      violation.id && typeof violation.id === 'string' && violation.id.trim()
+        ? violation.id.trim()
+        : `viol-${now}-${Math.random().toString(36).substring(2, 6)}`;
 
-    session.violations.push(newRecord);
+    const alreadyRecorded = session.violations.some(v => v.id === recordId);
+    if (!alreadyRecorded) {
+      const newRecord: ViolationRecord = {
+        id: recordId,
+        type: violation.type,
+        message: violation.message,
+        timestamp:
+          typeof violation.timestamp === 'number' && Number.isFinite(violation.timestamp)
+            ? violation.timestamp
+            : now,
+        snapshotUrl: violation.snapshotUrl,
+      };
+      session.violations.push(newRecord);
+    }
 
     const maxAllowed = this.data.config.maxViolations;
-    let isLocked = false;
+    let isLocked = session.status === 'LOCKED';
 
-    if (session.violations.length >= maxAllowed && session.status !== 'SUBMITTED') {
+    if (session.violations.length >= maxAllowed && session.status !== 'SUBMITTED' && session.status !== 'LOCKED') {
       session.status = 'LOCKED';
       session.lockCount = (session.lockCount || 0) + 1;
       isLocked = true;
     }
 
-    this.persist('sessions');
+    session.lastSeenAt = now;
+    session.connectionStatus = 'ONLINE';
+    this.persist('sessions', {
+      type: 'session_update',
+      sessionId: session.id,
+      scheduleId: session.scheduleId,
+      roomName: session.roomName,
+    });
     return { session, isLocked };
   }
 
@@ -1656,14 +2110,141 @@ class Database {
     }
 
     session.status = 'IN_PROGRESS';
+    if (!Array.isArray(session.unlockLog)) {
+      session.unlockLog = [];
+    }
     session.unlockLog.push({
       unlockedAt: Date.now(),
       unlockedBy,
-      reason: reason || 'Diizinkan kembali oleh pengawas ruangan',
+      reason: reason || 'Diizinkan kembali oleh pengawas ruangan / admin',
     });
 
-    this.persist('sessions');
+    this.persist('sessions', {
+      type: 'session_unlocked',
+      sessionId: session.id,
+      scheduleId: session.scheduleId,
+      roomName: session.roomName,
+    });
     return session;
+  }
+
+  public getResetSessionInfo(sessionId: string): { resetAt: number; resetBy: string; reason: string } | null {
+    const info = this.recentlyResetSessions.get(sessionId);
+    if (!info) return null;
+    if (Date.now() - info.resetAt > 1000 * 60 * 60 * 24) {
+      this.recentlyResetSessions.delete(sessionId);
+      return null;
+    }
+    return info;
+  }
+
+  public forceFinishExamByAdmin(
+    sessionId: string,
+    adminName: string,
+    reason?: string
+  ): StudentExamSession {
+    const session = this.getSessionById(sessionId);
+    if (!session) {
+      throw new Error('Sesi ujian tidak ditemukan');
+    }
+    if (session.status === 'SUBMITTED') {
+      throw new Error('Sesi ujian siswa ini sudah berstatus selesai (SUBMITTED).');
+    }
+    if (session.status === 'DISQUALIFIED') {
+      throw new Error('Sesi ujian siswa ini berstatus didiskualifikasi.');
+    }
+
+    const { earned, totalMax, percentage } = this.calculateScoreForSession(session);
+    const now = Date.now();
+    const cleanActor = String(adminName || 'Administrator CBT').trim() || 'Administrator CBT';
+    const cleanReason = String(reason || '').trim();
+
+    session.status = 'SUBMITTED';
+    session.finishedAt = now;
+    session.remainingSeconds = 0;
+    session.totalPoints = totalMax;
+    session.score = earned;
+    session.gradePercentage = percentage;
+    session.lastSeenAt = now;
+    session.lastSyncedAt = now;
+    session.connectionStatus = 'ONLINE';
+
+    if (!Array.isArray(session.unlockLog)) {
+      session.unlockLog = [];
+    }
+    session.unlockLog.push({
+      unlockedAt: now,
+      unlockedBy: cleanActor,
+      reason: cleanReason
+        ? `Force Close Admin: ${cleanReason}`
+        : 'Tes diselesaikan paksa (Force Close) oleh Administrator CBT',
+    });
+
+    this.persist('sessions', {
+      type: 'session_update',
+      sessionId: session.id,
+      scheduleId: session.scheduleId,
+      roomName: session.roomName,
+    });
+    return session;
+  }
+
+  public resetExamAttemptByAdmin(
+    sessionId: string,
+    adminName: string,
+    reason?: string
+  ): {
+    sessionId: string;
+    studentId: string;
+    scheduleId: string;
+    studentName: string;
+    roomName: string;
+    resetAt: number;
+    reason: string;
+  } {
+    const session = this.getSessionById(sessionId);
+    if (!session) {
+      throw new Error('Sesi ujian tidak ditemukan');
+    }
+
+    const now = Date.now();
+    const cleanActor = String(adminName || 'Administrator CBT').trim() || 'Administrator CBT';
+    const cleanReason =
+      String(reason || '').trim() ||
+      'Kendala perangkat siswa — pengerjaan direset dari awal oleh Administrator CBT';
+
+    const meta = {
+      sessionId: session.id,
+      studentId: session.studentId,
+      scheduleId: session.scheduleId,
+      studentName: session.studentName,
+      roomName: session.roomName,
+      resetAt: now,
+      reason: cleanReason,
+    };
+
+    this.data.sessions = this.data.sessions.filter(s => s.id !== sessionId);
+
+    // Prune expired reset tombstones and track this reset so active devices detect it cleanly
+    for (const [key, val] of this.recentlyResetSessions.entries()) {
+      if (now - val.resetAt > 1000 * 60 * 60 * 24) {
+        this.recentlyResetSessions.delete(key);
+      }
+    }
+    this.recentlyResetSessions.set(sessionId, {
+      resetAt: now,
+      resetBy: cleanActor,
+      reason: cleanReason,
+    });
+
+    this.persist('sessions', {
+      type: 'session_reset',
+      sessionId: meta.sessionId,
+      scheduleId: meta.scheduleId,
+      roomName: meta.roomName,
+    });
+
+    return meta;
   }
 
   public recordAISnapshot(
@@ -1782,21 +2363,77 @@ class Database {
     return { earned, totalMax, percentage };
   }
 
-  public submitExam(sessionId: string): StudentExamSession {
+  public submitExam(
+    sessionId: string,
+    payload?: {
+      answers?: Record<string, any>;
+      doubtfulAnswers?: Record<string, boolean>;
+      violations?: ViolationRecord[];
+    }
+  ): StudentExamSession {
     const session = this.getSessionById(sessionId);
     if (!session) {
       throw new Error('Sesi tidak ditemukan');
     }
 
+    // Merge final payload if supplied (crucial for offline recovery submission)
+    if (payload && session.status !== 'SUBMITTED') {
+      if (payload.answers && typeof payload.answers === 'object' && !Array.isArray(payload.answers)) {
+        if (!session.answers || typeof session.answers !== 'object') session.answers = {};
+        for (const [qId, val] of Object.entries(payload.answers)) {
+          session.answers[qId] = val;
+        }
+      }
+      if (payload.doubtfulAnswers && typeof payload.doubtfulAnswers === 'object' && !Array.isArray(payload.doubtfulAnswers)) {
+        if (!session.doubtfulAnswers || typeof session.doubtfulAnswers !== 'object') session.doubtfulAnswers = {};
+        for (const [qId, val] of Object.entries(payload.doubtfulAnswers)) {
+          session.doubtfulAnswers[qId] = Boolean(val);
+        }
+      }
+      if (Array.isArray(payload.violations) && payload.violations.length > 0) {
+        if (!Array.isArray(session.violations)) session.violations = [];
+        const existingIds = new Set(session.violations.map(v => v.id));
+        for (const v of payload.violations) {
+          if (!v || !v.type) continue;
+          const vId = v.id || `viol-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          if (!existingIds.has(vId)) {
+            existingIds.add(vId);
+            session.violations.push({
+              id: vId,
+              type: v.type,
+              message: String(v.message || 'Pelanggaran offline'),
+              timestamp: typeof v.timestamp === 'number' ? v.timestamp : Date.now(),
+              snapshotUrl: v.snapshotUrl,
+            });
+          }
+        }
+      }
+    }
+
+    if (session.status === 'SUBMITTED') {
+      session.lastSeenAt = Date.now();
+      session.connectionStatus = 'ONLINE';
+      return session;
+    }
+
     const { earned, totalMax, percentage } = this.calculateScoreForSession(session);
+    const now = Date.now();
 
     session.status = 'SUBMITTED';
-    session.finishedAt = Date.now();
+    session.finishedAt = now;
     session.totalPoints = totalMax;
     session.score = earned;
     session.gradePercentage = percentage;
+    session.lastSeenAt = now;
+    session.lastSyncedAt = now;
+    session.connectionStatus = 'ONLINE';
 
-    this.persist('sessions');
+    this.persist('sessions', {
+      type: 'session_update',
+      sessionId: session.id,
+      scheduleId: session.scheduleId,
+      roomName: session.roomName,
+    });
     return session;
   }
 
@@ -2185,6 +2822,7 @@ class Database {
   public mergeCloudSnapshot(payload: {
     data?: Partial<DatabaseSchema>;
     replacedCollections?: string[];
+    upsertCollections?: string[];
   }): {
     success: boolean;
     updatedKeys: string[];
@@ -2198,6 +2836,7 @@ class Database {
     this.preserveStaffAndStudentPasswords(targetData);
 
     const replacedSet = new Set(Array.isArray(payload?.replacedCollections) ? payload.replacedCollections : []);
+    const upsertSet = new Set(Array.isArray(payload?.upsertCollections) ? payload.upsertCollections : []);
     const updatedKeys: string[] = [];
 
     if (targetData.config && typeof targetData.config === 'object') {
@@ -2232,7 +2871,26 @@ class Database {
 
     for (const key of arrayKeys) {
       const incomingList = targetData[key];
-      if (Array.isArray(incomingList) && (incomingList.length > 0 || replacedSet.has(key))) {
+      if (!Array.isArray(incomingList)) continue;
+      if (upsertSet.has(key) && incomingList.length > 0) {
+        const existingList: any[] = Array.isArray((this.data as any)[key]) ? [...(this.data as any)[key]] : [];
+        const byId = new Map<string, number>();
+        existingList.forEach((item, idx) => {
+          if (item?.id) byId.set(String(item.id), idx);
+        });
+        for (const inc of incomingList) {
+          if (!inc || !inc.id) continue;
+          const idx = byId.get(String(inc.id));
+          if (idx !== undefined) {
+            existingList[idx] = { ...existingList[idx], ...inc };
+          } else {
+            byId.set(String(inc.id), existingList.length);
+            existingList.push(inc);
+          }
+        }
+        (this.data as any)[key] = existingList;
+        updatedKeys.push(key);
+      } else if (incomingList.length > 0 || replacedSet.has(key)) {
         (this.data as any)[key] = incomingList;
         updatedKeys.push(key);
       }

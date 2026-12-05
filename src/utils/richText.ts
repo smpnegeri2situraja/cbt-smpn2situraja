@@ -173,10 +173,13 @@ export function formatRichContentToHtml(rawInput: string | undefined | null): st
           const decoded = decodeBasicEntities(expr);
           return `<span class="cbt-math-rendered-block">${renderLatexToHtml(decoded, true)}</span>`;
         });
-        out = out.replace(/(?<!\\)\$([^$\n]+?)\$/g, (_m, expr) => {
+        const ESCAPED_DOLLAR_TOKEN = '\u0000CBT_ESCAPED_DOLLAR\u0000';
+        out = out.split('\\$').join(ESCAPED_DOLLAR_TOKEN);
+        out = out.replace(/\$([^$\n]+?)\$/g, (_m, expr) => {
           const decoded = decodeBasicEntities(expr);
           return `<span class="cbt-math-rendered-inline">${renderLatexToHtml(decoded, false)}</span>`;
         });
+        out = out.split(ESCAPED_DOLLAR_TOKEN).join('$');
         return out;
       })
       .join('');

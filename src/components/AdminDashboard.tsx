@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
 import {
@@ -71,10 +71,16 @@ import {
   fetchAdminCredentials,
   updateAdminCredentials,
   AdminCredentialsSummary,
+  resetStudentSession,
+  forceFinishExamSession,
+  resetExamAttemptFromScratch,
+  subscribeRealtimeStream,
 } from '../utils/api.ts';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   firebaseConfigMeta,
+  formatFirebaseAuthError,
+  getFirebaseDomainDiagnostics,
   signInWithFirebaseGoogle,
   signOutFirebase,
   subscribeFirebaseAuth,
@@ -155,6 +161,9 @@ import {
   UserCog,
   Camera,
   ClipboardList,
+  Unlock,
+  WifiOff,
+  Radio,
 } from 'lucide-react';
 import { ViolationAnalyticsChart } from './ViolationAnalyticsChart.tsx';
 import { DEFAULT_SCHOOL_LOGO, DEFAULT_DINAS_LOGO } from '../utils/defaultLogos.ts';
@@ -167,6 +176,7 @@ export type AdminDashboardTab =
   | 'ruang'
   | 'kelas'
   | 'siswa'
+  | 'monitoring'
   | 'jadwal'
   | 'analitik'
   | 'server_health'
@@ -187,6 +197,7 @@ const ALL_ADMIN_TABS: AdminDashboardTab[] = [
   'ruang',
   'kelas',
   'siswa',
+  'monitoring',
   'jadwal',
   'analitik',
   'server_health',
@@ -227,6 +238,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [sessions, setSessions] = useState<StudentExamSession[]>([]);
   const [health, setHealth] = useState<ServerHealthStats | null>(null);
   const [copiedPortalLink, setCopiedPortalLink] = useState(false);
+
+  // Real-time Admin Monitoring & Unlock State
+  const [monitoringScheduleId, setMonitoringScheduleId] = useState<string>('ALL');
+  const [monitoringRoomFilter, setMonitoringRoomFilter] = useState<string>('ALL');
+  const [monitoringStatusFilter, setMonitoringStatusFilter] = useState<
+    'ALL' | 'LOCKED' | 'IN_PROGRESS' | 'SUBMITTED'
+  >('ALL');
+  const [monitoringSearch, setMonitoringSearch] = useState('');
+  const [adminUnlockModalSession, setAdminUnlockModalSession] =
+    useState<StudentExamSession | null>(null);
+  const [adminUnlockReason, setAdminUnlockReason] = useState(
+    'Layar dibuka langsung oleh Administrator CBT'
+  );
+  const [adminUnlocking, setAdminUnlocking] = useState(false);
+  const [adminUnlockError, setAdminUnlockError] = useState<string | null>(null);
+  const [monitoringRefreshing, setMonitoringRefreshing] = useState(false);
+  const [forceFinishModalSession, setForceFinishModalSession] =
+    useState<StudentExamSession | null>(null);
+  const [forceFinishReason, setForceFinishReason] = useState(
+    'Tes diselesaikan paksa (Force Close) oleh Administrator CBT sesuai progres terakhir'
+  );
+  const [forceFinishLoading, setForceFinishLoading] = useState(false);
+  const [forceFinishError, setForceFinishError] = useState<string | null>(null);
+  const [resetAttemptModalSession, setResetAttemptModalSession] =
+    useState<StudentExamSession | null>(null);
+  const [resetAttemptReason, setResetAttemptReason] = useState(
+    'Kendala perangkat peserta — pengerjaan direset mulai dari awal oleh Administrator CBT'
+  );
+  const [resetAttemptLoading, setResetAttemptLoading] = useState(false);
+  const [resetAttemptError, setResetAttemptError] = useState<string | null>(null);
+  const [monitoringFeedback, setMonitoringFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Database Configuration & Management State
   const [dbConfig, setDbConfig] = useState<DatabaseConnectionConfig>({
@@ -538,6 +583,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Schedules & Token Rotation State
   const [schedules, setSchedules] = useState<ExamSchedule[]>([]);
+  const schedulesRef = useRef<ExamSchedule[]>([]);
+  useEffect(() => {
+    schedulesRef.current = schedules;
+  }, [schedules]);
   const [schModalOpen, setSchModalOpen] = useState(false);
   const [editingSchId, setEditingSchId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
@@ -616,6 +665,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         fetchQuestions(),
         fetchClasses(),
       ]);
+      schedulesRef.current = schList;
       setSchedules(schList);
       setSubjects(subList);
       setProctors(prcList);
@@ -645,22 +695,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         fetchSchedules(),
         fetchConfig(),
       ]);
-      setSchedules(prevSchedules => {
-        const changedSchedules = latestSchedules.filter(nextSch => {
-          const prevSch = prevSchedules.find(p => p.id === nextSch.id);
-          return !prevSch || prevSch.status !== nextSch.status || prevSch.token !== nextSch.token;
-        });
-        if (prevSchedules.length > 0 && changedSchedules.length > 0) {
-          notifyCloudMutation({
-            upserts: [
-              ...changedSchedules.map(record => ({ collection: 'schedules' as const, record })),
-              { collection: 'cbt_configs' as const, record: { id: 'system', configType: 'system', payload: latestConfig } },
-            ],
-          });
-        }
-        return latestSchedules;
+      const prevSchedules = schedulesRef.current;
+      const changedSchedules = latestSchedules.filter(nextSch => {
+        const prevSch = prevSchedules.find(p => p.id === nextSch.id);
+        return !prevSch || prevSch.status !== nextSch.status || prevSch.token !== nextSch.token;
       });
+      schedulesRef.current = latestSchedules;
+      setSchedules(latestSchedules);
       setConfig(latestConfig);
+      if (prevSchedules.length > 0 && changedSchedules.length > 0) {
+        notifyCloudMutation({
+          upserts: [
+            ...changedSchedules.map(record => ({ collection: 'schedules' as const, record })),
+            { collection: 'cbt_configs' as const, record: { id: 'system', configType: 'system', payload: latestConfig } },
+          ],
+        });
+      }
     } catch {
       // ignore transient poll error
     }
@@ -691,6 +741,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       loadStudents();
     };
     window.addEventListener('cbt_cloud_updated', handleCloudUpdated);
+    const unsubscribeStream = subscribeRealtimeStream({}, ev => {
+      if (
+        ev.type === 'session_update' ||
+        ev.type === 'session_unlocked' ||
+        ev.type === 'session_reset' ||
+        ev.type === 'db_update'
+      ) {
+        fetchProctorSessions().then(setSessions).catch(() => {});
+      }
+      if (ev.type === 'schedule_update' || ev.type === 'config_update') {
+        refreshSchedulesAndTokenState();
+      }
+    });
     const interval = setInterval(() => {
       fetchProctorSessions().then(setSessions).catch(() => {});
       fetchServerHealth().then(setHealth).catch(() => {});
@@ -698,6 +761,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }, 4000);
     return () => {
       clearInterval(interval);
+      unsubscribeStream();
       unsubscribeAuth();
       unsubscribeCloudSync();
       window.removeEventListener('cbt_cloud_updated', handleCloudUpdated);
@@ -705,12 +769,116 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, []);
 
   useEffect(() => {
-    if (activeTab !== 'jadwal') return;
+    if (activeTab !== 'jadwal' && activeTab !== 'monitoring') return;
     const secTimer = setInterval(() => {
       setNowTick(Date.now());
     }, 1000);
     return () => clearInterval(secTimer);
   }, [activeTab]);
+
+  const handleRefreshMonitoring = async () => {
+    setMonitoringRefreshing(true);
+    try {
+      const [latestSessions, latestSchedules] = await Promise.all([
+        fetchProctorSessions(),
+        fetchSchedules(),
+      ]);
+      setSessions(latestSessions);
+      setSchedules(latestSchedules);
+    } catch {
+      // ignore transient refresh errors
+    } finally {
+      setMonitoringRefreshing(false);
+    }
+  };
+
+  const handleAdminUnlockStudent = async (
+    targetSession?: StudentExamSession | null,
+    customReason?: string
+  ) => {
+    const sess = targetSession || adminUnlockModalSession;
+    if (!sess) return;
+    setAdminUnlocking(true);
+    setAdminUnlockError(null);
+    try {
+      const actorName = panitiaUser?.name || adminDisplayNameInput || 'Administrator CBT';
+      const reason =
+        (customReason || adminUnlockReason || '').trim() ||
+        'Layar dibuka langsung oleh Administrator CBT';
+      const res = await resetStudentSession(sess.id, actorName, reason);
+      if (res?.error || res?.success === false) {
+        throw new Error(res?.error || 'Gagal membuka kunci layar siswa');
+      }
+      const updatedList = await fetchProctorSessions().catch(() => null);
+      if (Array.isArray(updatedList)) {
+        setSessions(updatedList);
+      }
+      setAdminUnlockModalSession(null);
+    } catch (err: any) {
+      setAdminUnlockError(err?.message || 'Gagal membuka kunci layar siswa');
+    } finally {
+      setAdminUnlocking(false);
+    }
+  };
+
+  const handleAdminForceFinishStudent = async () => {
+    if (isPanitiaMode || !forceFinishModalSession) return;
+    setForceFinishLoading(true);
+    setForceFinishError(null);
+    try {
+      const actorName = adminDisplayNameInput || adminCredMeta.displayName || 'Administrator CBT';
+      const reason =
+        forceFinishReason.trim() ||
+        'Tes diselesaikan paksa (Force Close) oleh Administrator CBT';
+      const res = await forceFinishExamSession(forceFinishModalSession.id, actorName, reason);
+      const updatedSess = res.session;
+      setSessions(prev => prev.map(s => (s.id === updatedSess.id ? updatedSess : s)));
+      const refreshedList = await fetchProctorSessions().catch(() => null);
+      if (Array.isArray(refreshedList)) {
+        setSessions(refreshedList);
+      }
+      setMonitoringFeedback({
+        type: 'success',
+        message: `Tes atas nama ${updatedSess.studentName} berhasil diselesaikan paksa (Force Close). Nilai akhir tersimpan: ${updatedSess.gradePercentage ?? 0} (${updatedSess.score ?? 0}/${updatedSess.totalPoints ?? 0} poin).`,
+      });
+      setForceFinishModalSession(null);
+      setAdminUnlockModalSession(null);
+    } catch (err: any) {
+      setForceFinishError(err?.message || 'Gagal menyelesaikan paksa sesi ujian');
+    } finally {
+      setForceFinishLoading(false);
+    }
+  };
+
+  const handleAdminResetAttemptStudent = async () => {
+    if (isPanitiaMode || !resetAttemptModalSession) return;
+    setResetAttemptLoading(true);
+    setResetAttemptError(null);
+    const targetName = resetAttemptModalSession.studentName;
+    const targetId = resetAttemptModalSession.id;
+    try {
+      const actorName = adminDisplayNameInput || adminCredMeta.displayName || 'Administrator CBT';
+      const reason =
+        resetAttemptReason.trim() ||
+        'Kendala perangkat peserta — pengerjaan direset mulai dari awal oleh Administrator CBT';
+      await resetExamAttemptFromScratch(targetId, actorName, reason);
+      setSessions(prev => prev.filter(s => s.id !== targetId));
+      const refreshedList = await fetchProctorSessions().catch(() => null);
+      if (Array.isArray(refreshedList)) {
+        setSessions(refreshedList);
+      }
+      setMonitoringFeedback({
+        type: 'success',
+        message: `Pengerjaan ujian atas nama ${targetName} berhasil direset mulai dari awal. Siswa kini dapat login ulang dan memulai tes baru dengan waktu penuh.`,
+      });
+      setResetAttemptModalSession(null);
+      setAdminUnlockModalSession(null);
+    } catch (err: any) {
+      setResetAttemptError(err?.message || 'Gagal mereset pengerjaan ujian siswa dari awal');
+    } finally {
+      setResetAttemptLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (config?.tokenNextChangeAt && nowTick >= config.tokenNextChangeAt) {
@@ -908,6 +1076,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const formatFirebaseErrorMsg = (err: unknown, fallback: string) => {
     const raw = err instanceof Error ? err.message : String(err);
+    if (
+      raw.includes('auth/') ||
+      raw.toLowerCase().includes('the client is offline')
+    ) {
+      return formatFirebaseAuthError(err, fallback);
+    }
     try {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.operationType && parsed.error) {
@@ -1064,16 +1238,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       if (dbConfig.engine === 'firebase_firestore') {
         const fbPing = await pingFirestoreConnection();
-        const saved = await saveDatabaseConfig({
+        const nextConfig: DatabaseConnectionConfig = {
           ...dbConfig,
+          engine: 'firebase_firestore',
           projectId: fbPing.projectId,
           databaseName: fbPing.databaseId,
           status: 'CONNECTED',
           latencyMs: fbPing.latencyMs,
           activeDriverName: `Google Firebase Firestore (${fbPing.projectId})`,
           concurrencyCapacity: 1000,
-        });
-        setDbConfig(saved.config);
+        };
+        try {
+          const saved = await saveDatabaseConfig(nextConfig);
+          setDbConfig(saved.config);
+        } catch {
+          setDbConfig(nextConfig);
+        }
         setTestConnResult({
           success: true,
           latencyMs: fbPing.latencyMs,
@@ -1627,7 +1807,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     const isSessionSystemActive = Boolean(config.useSessionSystem);
     const useAutoForSchedule =
-      typeof newSch.autoScheduleMode === 'boolean' ? newSch.autoScheduleMode : !isSessionSystemActive;
+      typeof newSch.autoScheduleMode === 'boolean' ? newSch.autoScheduleMode : true;
 
     const payload: Partial<ExamSchedule> = {
       ...newSch,
@@ -1668,7 +1848,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Toggle Status Manual vs Auto
   const handleToggleScheduleStatus = async (sch: ExamSchedule) => {
-    const isAutoManaged = !config.useSessionSystem || sch.autoScheduleMode === true;
+    const isAutoManaged = sch.autoScheduleMode !== false || !config.useSessionSystem;
     if (isAutoManaged) {
       alert('Jadwal ini menggunakan mode Otomatis Waktu. Nonaktifkan pengaturan Otomatis pada jadwal (atau aktifkan Sistem Sesi Manual) untuk mengatur status secara manual.');
       return;
@@ -1693,7 +1873,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleToggleAutoMode = async (sch: ExamSchedule) => {
-    const nextAuto = !(sch.autoScheduleMode === true || (!config.useSessionSystem && sch.autoScheduleMode !== false));
+    const isCurrentlyAuto = sch.autoScheduleMode !== false || !config.useSessionSystem;
+    const nextAuto = !isCurrentlyAuto;
     const updated = await updateSchedule(sch.id, { autoScheduleMode: nextAuto });
     const [list, latestCfg] = await Promise.all([fetchSchedules(), fetchConfig()]);
     setSchedules(list);
@@ -3199,14 +3380,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   return (
     <>
-    <div className={`max-w-7xl mx-auto px-4 py-8 space-y-6 ${cardsModalOpen || proctorCardsModalOpen ? 'print:hidden' : ''}`}>
+    <div className={`max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5 ${cardsModalOpen || proctorCardsModalOpen ? 'print:hidden' : ''}`}>
       {/* Header bar */}
-      <div className="bg-white rounded-2xl p-5 text-slate-800 border-2 border-slate-300 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-        <div className="flex items-center space-x-3.5">
+      <div className="bg-white rounded-2xl p-4 sm:p-5 text-slate-800 border border-slate-200 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5">
           <button
             type="button"
             onClick={() => setSidebarMobileOpen(!sidebarMobileOpen)}
-            className="lg:hidden p-2 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 cursor-pointer"
+            className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
             title="Buka / Tutup Menu Sidebar"
           >
             {sidebarMobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -3214,61 +3395,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <img
             src={schoolProfile.schoolLogo || config.schoolLogo || DEFAULT_SCHOOL_LOGO}
             alt={schoolProfile.name || config.schoolName || 'Logo Sekolah'}
-            className="w-12 h-12 rounded-2xl object-contain bg-white border-2 border-slate-300 p-1 shadow-2xs shrink-0"
+            className="w-11 h-11 rounded-xl object-contain bg-white border border-slate-200 p-1 shrink-0"
           />
           <div>
-            <h1 className="text-lg font-black text-slate-900 tracking-tight flex flex-wrap items-center gap-2">
-              <span>{isPanitiaMode ? 'Panel Panitia Ujian CBT' : 'Panel Administrator CBT Terpusat'}</span>
+            <h1 className="text-lg font-bold text-slate-900 tracking-tight flex flex-wrap items-center gap-2">
+              <span>{isPanitiaMode ? 'Panel Panitia Ujian CBT' : 'Panel Administrator CBT'}</span>
               {isPanitiaMode && (
-                <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-300 text-[11px] font-bold">
-                  <ClipboardList className="w-3 h-3 text-teal-700" />
-                  <span>Role Panitia</span>
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-teal-700">
+                  <ClipboardList className="w-3.5 h-3.5 text-teal-600" />
+                  <span>· Panitia</span>
                 </span>
               )}
             </h1>
-            <p className="text-xs text-slate-600 mt-0.5">
+            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
               {isPanitiaMode
-                ? `${schoolProfile.name || config.schoolName} • Petugas: ${panitiaUser?.name || 'Panitia Ujian'} • Akses 5 Menu Operasional`
-                : `${schoolProfile.name || config.schoolName} • Database Kapasitas 500+ Siswa Aktif`}
+                ? `${schoolProfile.name || config.schoolName} · Petugas: ${panitiaUser?.name || 'Panitia Ujian'} · 5 Menu Operasional`
+                : `${schoolProfile.name || config.schoolName} · ${totalStudents} Siswa Terdaftar`}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="px-3 py-1 bg-purple-50 text-purple-800 border border-purple-200 rounded-full text-xs font-bold">
-            {schoolProfile.activeExamName || config.activeExamName || 'CBT Assessment'}
-          </span>
-          {cloudSyncState.online && cloudSyncState.staffAuthorized && cloudSyncState.realtimeListenerActive ? (
-            <span className="hidden sm:inline-flex items-center space-x-1.5 px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-xs font-bold">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <Cloud className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Full Online Cloud</span>
-            </span>
-          ) : (
+          {!(cloudSyncState.online && cloudSyncState.staffAuthorized && cloudSyncState.realtimeListenerActive) && (
             <button
               type="button"
               onClick={handleFirebaseGoogleSignIn}
               disabled={firebaseAuthLoading}
-              className="inline-flex items-center space-x-1.5 px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-full text-xs font-bold cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
             >
               <Cloud className="w-3.5 h-3.5" />
               <span>{firebaseAuthLoading ? 'Menghubungkan...' : 'Aktifkan Cloud Full Online'}</span>
             </button>
           )}
-          <span className="hidden sm:inline-flex items-center space-x-1.5 px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-xs font-bold">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>Server NTP Sinkron</span>
-          </span>
         </div>
       </div>
 
       {cloudSyncState.lastError && (
-        <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-900 font-semibold flex items-center justify-between gap-3">
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium flex items-center justify-between gap-3">
           <span>Kendala sinkronisasi Cloud Full Online: {cloudSyncState.lastError}</span>
           <button
             type="button"
             onClick={() => void forceFlushCloudSync()}
-            className="px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+            className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
           >
             Sinkronkan Ulang
           </button>
@@ -3276,38 +3444,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       )}
 
       {/* Main Layout Container: Sidebar Navigation + Content */}
-      <div className="flex flex-col lg:flex-row gap-6 items-start">
+      <div className="flex flex-col lg:flex-row gap-5 items-start">
         {/* Navigation Sidebar */}
         <aside
-          className={`w-full lg:w-72 shrink-0 bg-white rounded-2xl border-2 border-slate-300 shadow-xs p-4 space-y-4 ${
+          className={`w-full lg:w-72 shrink-0 bg-white rounded-2xl border border-slate-200 shadow-xs p-4 space-y-4 lg:sticky lg:top-16 ${
             sidebarMobileOpen ? 'block' : 'hidden lg:block'
           }`}
         >
           {/* Header Mobile Close & Title */}
-          <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-            <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">
+          <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
               {isPanitiaMode ? 'Menu Navigasi Panitia' : 'Menu Navigasi Admin'}
             </span>
             <button
               type="button"
               onClick={() => setSidebarMobileOpen(false)}
-              className="lg:hidden p-1 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100"
+              className="lg:hidden p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
           {/* Active School Identity Badge in Sidebar */}
-          <div className={`flex items-center space-x-3 p-3 border-2 rounded-xl ${
-            isPanitiaMode ? 'bg-teal-50/70 border-teal-200' : 'bg-purple-50/70 border-purple-200'
-          }`}>
+          <div className="flex items-center gap-3 p-3 bg-slate-50 border border-slate-200 rounded-xl">
             <img
               src={schoolProfile.schoolLogo || config.schoolLogo || DEFAULT_SCHOOL_LOGO}
               alt="Logo Sekolah"
-              className="w-10 h-10 object-contain rounded-lg bg-white border border-slate-200 p-0.5 shadow-2xs shrink-0"
+              className="w-10 h-10 object-contain rounded-lg bg-white border border-slate-200 p-0.5 shrink-0"
             />
             <div className="min-w-0 flex-1">
-              <div className="text-xs font-black text-slate-900 truncate">
+              <div className="text-xs font-bold text-slate-900 truncate">
                 {isPanitiaMode
                   ? panitiaUser?.name || schoolProfile.name || config.schoolName || 'Panitia Ujian'
                   : schoolProfile.name || config.schoolName || 'SMP NEGERI 2 SITURAJA'}
@@ -3498,11 +3664,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
 
           {/* Group 2: Pelaksanaan Ujian */}
-          {(['jadwal', 'analitik'] as AdminDashboardTab[]).some(t => allowedTabSet.has(t)) && (
+          {(['monitoring', 'jadwal', 'analitik'] as AdminDashboardTab[]).some(t => allowedTabSet.has(t)) && (
             <div className="space-y-1">
               <div className="px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
                 Pelaksanaan Ujian
               </div>
+
+              {allowedTabSet.has('monitoring') && (
+                <button
+                  onClick={() => navigateToTab('monitoring')}
+                  className={`w-full px-3 py-2.5 rounded-xl transition flex items-center justify-between text-xs font-bold cursor-pointer ${
+                    activeTab === 'monitoring'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-700 hover:bg-emerald-50'
+                  }`}
+                >
+                  <div className="flex items-center space-x-2.5">
+                    <Radio className="w-4 h-4" />
+                    <span>Monitoring &amp; Kunci</span>
+                  </div>
+                  {sessions.filter(s => s.status === 'LOCKED').length > 0 ? (
+                    <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-mono font-bold animate-pulse">
+                      {sessions.filter(s => s.status === 'LOCKED').length} Kunci
+                    </span>
+                  ) : (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                        activeTab === 'monitoring'
+                          ? 'bg-emerald-800 text-emerald-100'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {sessions.filter(s => s.status === 'IN_PROGRESS').length}
+                    </span>
+                  )}
+                </button>
+              )}
 
               {allowedTabSet.has('jadwal') && (
                 <button
@@ -3576,7 +3773,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <Server className="w-4 h-4" />
                     <span>Monitoring Server</span>
                   </div>
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  <span className="w-2 h-2 rounded-full bg-emerald-500" />
                 </button>
               )}
 
@@ -4393,9 +4590,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     startTime: isSessionActive ? (sesi1?.startTime || '07:30') : '07:30',
                     endDate: today,
                     endTime: isSessionActive ? (sesi1?.endTime || '09:30') : '09:30',
-                    autoScheduleMode: !isSessionActive,
+                    autoScheduleMode: true,
                     kkm: 75,
-                    status: isSessionActive ? 'active' : 'draft',
+                    status: 'draft',
                     sessionShift: isSessionActive ? 'Sesi 1' : 'Sesi 0',
                     lateToleranceMinutes: 15,
                     finishLockMinutesBeforeEnd: undefined,
@@ -4771,7 +4968,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {schedules.map(sch => {
-              const isAutoManaged = !config.useSessionSystem || sch.autoScheduleMode === true;
+              const isAutoManaged = sch.autoScheduleMode !== false || !config.useSessionSystem;
               const isScheduleActive = sch.status === 'active';
               const isAutoRotate = config.tokenAutoRotate !== false;
               const remainingSec =
@@ -4856,7 +5053,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div className="text-[11px] text-slate-700">
                       Tanggal: <b>{sch.date || '-'}</b> {sch.endDate && sch.endDate !== sch.date ? ` s.d. ${sch.endDate}` : ''} • Durasi: <b>{sch.durationMinutes} Menit</b> • Sesi:{' '}
-                      <b className={!isAutoManaged ? 'text-indigo-700' : 'text-slate-500 line-through'}>
+                      <b className={config.useSessionSystem ? 'text-indigo-700' : 'text-slate-500'}>
                         {sch.sessionShift || 'Sesi 1'}
                       </b>
                       {isAutoManaged && (
@@ -6285,44 +6482,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {allowedTabSet.has('pengaturan') && activeTab === 'pengaturan' && (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
           {/* Card 1: Admin Username & Password Settings */}
-          <div className="bg-white dark:bg-slate-800 rounded-2xl p-6 border border-slate-200 dark:border-slate-700 shadow-sm space-y-5">
+          <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center space-x-2">
+                <h2 className="text-base font-bold text-slate-900 flex items-center space-x-2">
                   <KeyRound className="w-5 h-5 text-indigo-600" />
                   <span>Pengaturan Akun & Password Admin</span>
                 </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                <p className="text-xs text-slate-500 mt-1">
                   Ubah username dan password login Administrator CBT. Password disimpan terenkripsi aman di server.
                 </p>
               </div>
               <span
                 className={`shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold border ${
                   adminCredMeta.isCustomConfigured
-                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
-                    : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-amber-50 text-amber-700 border-amber-200'
                 }`}
               >
                 {adminCredMeta.isCustomConfigured ? 'Kredensial Kustom Aktif' : 'Default Sistem'}
               </span>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3 text-xs">
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3 text-xs">
               <div className="flex items-center space-x-3">
-                <div className="w-9 h-9 rounded-xl bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 flex items-center justify-center shrink-0">
+                <div className="w-9 h-9 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
                   <UserCog className="w-4 h-4" />
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Username Login Admin Saat Ini</div>
-                  <div className="font-mono font-bold text-slate-900 dark:text-white text-sm">
+                  <div className="text-[11px] text-slate-500">Username Login Admin Saat Ini</div>
+                  <div className="font-mono font-bold text-slate-900 text-sm">
                     {adminCredMeta.username}
                   </div>
                 </div>
               </div>
-              <div className="text-right text-[11px] text-slate-500 dark:text-slate-400">
+              <div className="text-right text-[11px] text-slate-500">
                 <div>{adminCredMeta.displayName}</div>
                 {adminCredMeta.updatedAt && (
-                  <div className="text-[10px]">
+                  <div className="text-[10px] tabular-nums">
                     Diperbarui: {new Date(adminCredMeta.updatedAt).toLocaleString('id-ID')}
                   </div>
                 )}
@@ -6330,7 +6527,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {!adminCredMeta.isCustomConfigured && (
-              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-800 dark:text-amber-200 flex items-start space-x-2">
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-start space-x-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
                 <span>
                   Saat ini akun admin masih memakai kredensial bawaan (<strong className="font-mono">admin</strong> / <strong className="font-mono">admin123</strong>). Demi keamanan server ujian, segera ubah username dan password Anda di bawah ini.
@@ -6341,7 +6538,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <form onSubmit={handleSaveAdminCredentials} className="space-y-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block font-bold text-slate-700 mb-1">
                     Username Admin Baru *
                   </label>
                   <input
@@ -6352,13 +6549,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     value={adminUsernameInput}
                     onChange={e => setAdminUsernameInput(e.target.value)}
                     placeholder="Contoh: operator_cbt"
-                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white font-mono"
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900 font-mono"
                   />
-                  <span className="text-[10px] text-slate-400">Tanpa spasi (huruf, angka, ., _, -, @).</span>
+                  <span className="text-[10px] text-slate-500">Tanpa spasi (huruf, angka, ., _, -, @).</span>
                 </div>
 
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block font-bold text-slate-700 mb-1">
                     Nama Tampilan Admin
                   </label>
                   <input
@@ -6367,13 +6564,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     value={adminDisplayNameInput}
                     onChange={e => setAdminDisplayNameInput(e.target.value)}
                     placeholder="Administrator CBT"
-                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block font-bold text-slate-700 mb-1">
                   Email Login Cadangan (Opsional)
                 </label>
                 <input
@@ -6381,13 +6578,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   value={adminEmailInput}
                   onChange={e => setAdminEmailInput(e.target.value)}
                   placeholder="admin@sekolah.sch.id"
-                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900"
                 />
               </div>
 
-              <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-3">
+              <div className="pt-2 border-t border-slate-200 space-y-3">
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block font-bold text-slate-700 mb-1">
                     Password Saat Ini (Wajib untuk Verifikasi) *
                   </label>
                   <div className="relative">
@@ -6397,12 +6594,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       value={adminCurrentPassword}
                       onChange={e => setAdminCurrentPassword(e.target.value)}
                       placeholder="Masukkan password admin yang aktif saat ini"
-                      className="w-full px-3.5 py-2 pr-10 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                      className="w-full px-3.5 py-2 pr-10 rounded-xl border border-slate-300 bg-slate-50 text-slate-900"
                     />
                     <button
                       type="button"
                       onClick={() => setShowAdminPassCurrent(prev => !prev)}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                       title={showAdminPassCurrent ? 'Sembunyikan' : 'Tampilkan'}
                     >
                       {showAdminPassCurrent ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -6412,7 +6609,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    <label className="block font-bold text-slate-700 mb-1">
                       Password Baru (Min. 6 Karakter)
                     </label>
                     <div className="relative">
@@ -6421,12 +6618,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         value={adminNewPassword}
                         onChange={e => setAdminNewPassword(e.target.value)}
                         placeholder="Kosongkan jika tetap"
-                        className="w-full px-3.5 py-2 pr-10 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                        className="w-full px-3.5 py-2 pr-10 rounded-xl border border-slate-300 bg-slate-50 text-slate-900"
                       />
                       <button
                         type="button"
                         onClick={() => setShowAdminPassNew(prev => !prev)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                         title={showAdminPassNew ? 'Sembunyikan' : 'Tampilkan'}
                       >
                         {showAdminPassNew ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -6435,7 +6632,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   <div>
-                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    <label className="block font-bold text-slate-700 mb-1">
                       Konfirmasi Password Baru
                     </label>
                     <div className="relative">
@@ -6444,12 +6641,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         value={adminConfirmPassword}
                         onChange={e => setAdminConfirmPassword(e.target.value)}
                         placeholder="Ulangi password baru"
-                        className="w-full px-3.5 py-2 pr-10 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                        className="w-full px-3.5 py-2 pr-10 rounded-xl border border-slate-300 bg-slate-50 text-slate-900"
                       />
                       <button
                         type="button"
                         onClick={() => setShowAdminPassConfirm(prev => !prev)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                         title={showAdminPassConfirm ? 'Sembunyikan' : 'Tampilkan'}
                       >
                         {showAdminPassConfirm ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -6460,14 +6657,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               {adminCredError && (
-                <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 rounded-xl flex items-start space-x-2">
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl flex items-start space-x-2">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{adminCredError}</span>
                 </div>
               )}
 
               {adminCredSuccess && (
-                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 rounded-xl flex items-start space-x-2">
+                <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-xl flex items-start space-x-2">
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{adminCredSuccess}</span>
                 </div>
@@ -6476,7 +6673,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="submit"
                 disabled={adminCredSaving}
-                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold rounded-xl shadow-md shadow-indigo-600/25 transition flex items-center justify-center space-x-2"
+                className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold rounded-xl shadow-xs transition flex items-center justify-center space-x-2 cursor-pointer"
               >
                 <Lock className="w-4 h-4" />
                 <span>{adminCredSaving ? 'Menyimpan Kredensial...' : 'Simpan Username & Password Admin'}</span>
@@ -6485,45 +6682,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           {/* Card 2: Centralized Anti-Cheat Config */}
-          <div className="bg-white dark:bg-slate-800 rounded-2xl p-6 border border-slate-200 dark:border-slate-700 shadow-sm space-y-6">
+          <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs space-y-6">
             <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center space-x-2">
+              <h2 className="text-base font-bold text-slate-900 flex items-center space-x-2">
                 <ShieldAlert className="w-5 h-5 text-purple-600" />
                 <span>Konfigurasi Terpusat Sistem Ujian Anti-Curang</span>
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Pengaturan ini berlaku secara global untuk seluruh 500+ siswa dan perangkat saat ujian berlangsung.
+              <p className="text-xs text-slate-500 mt-1">
+                Pengaturan ini berlaku secara global untuk seluruh peserta dan perangkat saat ujian berlangsung.
               </p>
             </div>
 
             <form onSubmit={handleSaveConfig} className="space-y-4 text-xs">
               <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block font-bold text-slate-700 mb-1">
                   Nama Sekolah / Instansi:
                 </label>
                 <input
                   type="text"
                   value={config.schoolName}
                   onChange={e => setConfig({ ...config, schoolName: e.target.value })}
-                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block font-bold text-slate-700 mb-1">
                     Tahun Pelajaran:
                   </label>
                   <input
                     type="text"
                     value={config.academicYear}
                     onChange={e => setConfig({ ...config, academicYear: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900"
                   />
                 </div>
 
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block font-bold text-slate-700 mb-1">
                     Batas Toleransi Pelanggaran (Maks. Kunci):
                   </label>
                   <input
@@ -6532,20 +6729,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     min={1}
                     max={10}
                     onChange={e => setConfig({ ...config, maxViolations: Number(e.target.value) })}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white font-mono font-bold"
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900 font-mono font-bold tabular-nums"
                   />
-                  <span className="text-[10px] text-slate-400">Jika melampaui, layar siswa terkunci otomatis.</span>
+                  <span className="text-[10px] text-slate-500">Jika melampaui, layar siswa terkunci otomatis.</span>
                 </div>
               </div>
 
               {/* Batas Waktu Pengaktifan Tombol Selesai */}
-              <div className="p-3.5 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 space-y-2.5">
+              <div className="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-2.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
-                    <label className="block font-bold text-indigo-950 dark:text-indigo-200 text-xs">
+                    <label className="block font-bold text-indigo-950 text-xs">
                       Batas Waktu Pengaktifan Tombol Selesai Ujian (Menit Sebelum Berakhir):
                     </label>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
+                    <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
                       Tombol <b>Selesai / Kirim Ujian</b> pada halaman siswa dinonaktifkan sejak mulai pengerjaan hingga sisa waktu mencapai batas menit ini sebelum durasi ujian atau jadwal akhir berakhir. Isi <b>0</b> jika ingin tombol selalu aktif.
                     </p>
                   </div>
@@ -6559,9 +6756,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         const val = e.target.value === '' ? 0 : Math.max(0, Math.min(600, Math.round(Number(e.target.value) || 0)));
                         setConfig({ ...config, finishLockMinutesBeforeEnd: val });
                       }}
-                      className="w-20 px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono font-black text-center text-sm"
+                      className="w-20 px-3 py-2 rounded-xl border border-indigo-300 bg-white text-slate-900 font-mono font-black text-center text-sm tabular-nums"
                     />
-                    <span className="text-xs font-bold text-slate-700 dark:text-slate-300">Menit</span>
+                    <span className="text-xs font-bold text-slate-700">Menit</span>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -6583,7 +6780,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
                           isSelected
                             ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:bg-indigo-100/60'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-indigo-50'
                         }`}
                       >
                         {preset.label}
@@ -6594,7 +6791,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               {/* Checkbox Toggles */}
-              <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-700">
+              <div className="space-y-3 pt-2 border-t border-slate-200">
                 <label className="flex items-center space-x-3 cursor-pointer">
                   <input
                     type="checkbox"
@@ -6603,7 +6800,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="rounded text-purple-600"
                   />
                   <div>
-                    <span className="font-bold text-slate-800 dark:text-slate-200">Kunci Layar Penuh Ketat (Fullscreen Strict Lock)</span>
+                    <span className="font-bold text-slate-800">Kunci Layar Penuh Ketat (Fullscreen Strict Lock)</span>
                     <p className="text-[11px] text-slate-500">Mencegah siswa membuka tab lain, meminimalisir jendela, atau menggunakan tombol Escape.</p>
                   </div>
                 </label>
@@ -6616,7 +6813,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="rounded text-purple-600"
                   />
                   <div>
-                    <span className="font-bold text-slate-800 dark:text-slate-200">AI Proctoring Ringan (Webcam Face & Gaze Detection)</span>
+                    <span className="font-bold text-slate-800">AI Proctoring Ringan (Webcam Face & Gaze Detection)</span>
                     <p className="text-[11px] text-slate-500">Analisis snapshot berkala dengan efisiensi memori tinggi untuk gawai spesifikasi rendah.</p>
                   </div>
                 </label>
@@ -6629,7 +6826,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="rounded text-purple-600"
                   />
                   <div>
-                    <span className="font-bold text-slate-800 dark:text-slate-200">Blokir Tombol Copy-Paste & Shortcut DevTools (F12, Ctrl+C/V)</span>
+                    <span className="font-bold text-slate-800">Blokir Tombol Copy-Paste & Shortcut DevTools (F12, Ctrl+C/V)</span>
                     <p className="text-[11px] text-slate-500">Mencegah penyalinan teks soal dan inspeksi elemen.</p>
                   </div>
                 </label>
@@ -6642,14 +6839,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="rounded text-purple-600"
                   />
                   <div>
-                    <span className="font-bold text-slate-800 dark:text-slate-200">Tampilkan Nilai Ujian Langsung kepada Siswa</span>
+                    <span className="font-bold text-slate-800">Tampilkan Nilai Ujian Langsung kepada Siswa</span>
                     <p className="text-[11px] text-slate-500">Siswa dapat langsung melihat skor perolehannya begitu menekan tombol selesai.</p>
                   </div>
                 </label>
               </div>
 
               {configSavedNotice && (
-                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 rounded-xl flex items-center space-x-2">
+                <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-xl flex items-center space-x-2">
                   <CheckCircle2 className="w-4 h-4" />
                   <span>Konfigurasi sistem berhasil disimpan ke database pusat!</span>
                 </div>
@@ -6657,7 +6854,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-3 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-md shadow-purple-600/25 transition"
+                className="w-full py-3 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-xl shadow-xs transition cursor-pointer"
               >
                 Simpan Perubahan Konfigurasi
               </button>
@@ -6665,6 +6862,469 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* TAB 4B: REAL-TIME MONITORING & ADMIN UNLOCK */}
+      {allowedTabSet.has('monitoring') && activeTab === 'monitoring' && (() => {
+        const monitoringBaseSessions = sessions.filter(s => {
+          if (monitoringScheduleId !== 'ALL' && s.scheduleId !== monitoringScheduleId) return false;
+          if (monitoringRoomFilter !== 'ALL' && s.roomName !== monitoringRoomFilter) return false;
+          return true;
+        });
+
+        const totalMonitored = monitoringBaseSessions.length;
+        const lockedMonitored = monitoringBaseSessions.filter(s => s.status === 'LOCKED').length;
+        const inProgressMonitored = monitoringBaseSessions.filter(
+          s => s.status === 'IN_PROGRESS'
+        ).length;
+        const onlineLiveCount = monitoringBaseSessions.filter(
+          s =>
+            s.status === 'IN_PROGRESS' &&
+            s.connectionStatus !== 'OFFLINE' &&
+            Boolean(s.lastSeenAt) &&
+            nowTick - Number(s.lastSeenAt || 0) <= 45000
+        ).length;
+        const submittedMonitored = monitoringBaseSessions.filter(
+          s => s.status === 'SUBMITTED'
+        ).length;
+
+        const roomFilterOptions = Array.from(
+          new Set([
+            ...rooms.map(r => r.name).filter(Boolean),
+            ...sessions.map(s => s.roomName).filter(Boolean),
+          ])
+        ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+        const filteredMonitoringSessions = monitoringBaseSessions
+          .filter(s => {
+            if (monitoringStatusFilter !== 'ALL' && s.status !== monitoringStatusFilter) return false;
+            if (monitoringSearch.trim()) {
+              const q = monitoringSearch.trim().toLowerCase();
+              return (
+                (s.studentName || '').toLowerCase().includes(q) ||
+                (s.studentNisn || '').toLowerCase().includes(q) ||
+                (s.studentClass || '').toLowerCase().includes(q) ||
+                (s.roomName || '').toLowerCase().includes(q)
+              );
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const rank = (st: StudentExamSession['status']) =>
+              st === 'LOCKED' ? 0 : st === 'IN_PROGRESS' ? 1 : 2;
+            const rDiff = rank(a.status) - rank(b.status);
+            if (rDiff !== 0) return rDiff;
+            return (b.lastSeenAt || b.startedAt || 0) - (a.lastSeenAt || a.startedAt || 0);
+          });
+
+        return (
+          <div className="space-y-6">
+            {/* Header Banner */}
+            <div className="bg-white rounded-2xl p-6 border-2 border-slate-200 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center space-x-2.5">
+                  <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-black">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+                    <span>LIVE REAL-TIME</span>
+                  </span>
+                  <h3 className="text-lg font-black text-slate-900">
+                    Monitoring Ujian Real-Time &amp; Buka Kunci Layar (Admin)
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-600 mt-1">
+                  Pantau progres siswa secara langsung di seluruh ruangan dan buka layar siswa yang terkunci secara seketika.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleRefreshMonitoring}
+                disabled={monitoringRefreshing}
+                className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center space-x-2 self-start lg:self-auto transition cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${monitoringRefreshing ? 'animate-spin' : ''}`} />
+                <span>Segarkan Live</span>
+              </button>
+            </div>
+
+            {monitoringFeedback && (
+              <div
+                className={`rounded-2xl px-4 py-3 border-2 flex items-center justify-between gap-3 text-xs font-bold ${
+                  monitoringFeedback.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-rose-50 border-rose-300 text-rose-900'
+                }`}
+              >
+                <div className="flex items-center space-x-2">
+                  {monitoringFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  )}
+                  <span>{monitoringFeedback.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMonitoringFeedback(null)}
+                  className="text-slate-500 hover:text-slate-900 font-bold px-1.5 py-0.5 rounded cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* KPI Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white p-4 rounded-2xl border-2 border-slate-200 shadow-xs">
+                <div className="text-xs font-bold text-slate-500 flex items-center space-x-1.5">
+                  <Users className="w-4 h-4 text-indigo-600" />
+                  <span>Total Peserta Terpantau</span>
+                </div>
+                <div className="text-2xl font-black text-slate-900 mt-1 font-mono">
+                  {totalMonitored}
+                </div>
+              </div>
+
+              <div className="bg-white p-4 rounded-2xl border-2 border-emerald-200 shadow-xs">
+                <div className="text-xs font-bold text-emerald-700 flex items-center space-x-1.5">
+                  <Wifi className="w-4 h-4 text-emerald-600" />
+                  <span>Sedang Ujian / Online Live</span>
+                </div>
+                <div className="mt-1 flex items-baseline space-x-2">
+                  <span className="text-2xl font-black text-emerald-700 font-mono">
+                    {onlineLiveCount}
+                  </span>
+                  <span className="text-xs font-bold text-slate-500 font-mono">
+                    / {inProgressMonitored} aktif
+                  </span>
+                </div>
+              </div>
+
+              <div
+                onClick={() => setMonitoringStatusFilter('LOCKED')}
+                className={`p-4 rounded-2xl border-2 shadow-xs cursor-pointer transition ${
+                  lockedMonitored > 0
+                    ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-300'
+                    : 'bg-white border-slate-200 hover:border-slate-300'
+                }`}
+              >
+                <div className="text-xs font-black text-rose-700 flex items-center space-x-1.5">
+                  <Lock className="w-4 h-4 text-rose-600" />
+                  <span>Layar Terkunci (Klik Filter)</span>
+                </div>
+                <div className="text-2xl font-black text-rose-700 mt-1 font-mono">
+                  {lockedMonitored}
+                </div>
+              </div>
+
+              <div className="bg-white p-4 rounded-2xl border-2 border-slate-200 shadow-xs">
+                <div className="text-xs font-bold text-blue-700 flex items-center space-x-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-blue-600" />
+                  <span>Sudah Selesai</span>
+                </div>
+                <div className="text-2xl font-black text-blue-700 mt-1 font-mono">
+                  {submittedMonitored}
+                </div>
+              </div>
+            </div>
+
+            {/* Filter Toolbar */}
+            <div className="bg-white p-4 rounded-2xl border-2 border-slate-200 shadow-xs space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                    Filter Jadwal Ujian
+                  </label>
+                  <select
+                    value={monitoringScheduleId}
+                    onChange={e => setMonitoringScheduleId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 font-semibold focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value="ALL">Semua Jadwal Asesmen ({schedules.length})</option>
+                    {schedules.map(sch => (
+                      <option key={sch.id} value={sch.id}>
+                        {sch.subjectName} — {sch.title} ({sch.status})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                    Filter Ruangan
+                  </label>
+                  <select
+                    value={monitoringRoomFilter}
+                    onChange={e => setMonitoringRoomFilter(e.target.value)}
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 font-semibold focus:outline-none focus:border-emerald-600"
+                  >
+                    <option value="ALL">Semua Ruangan ({roomFilterOptions.length})</option>
+                    {roomFilterOptions.map(rm => (
+                      <option key={rm} value={rm}>
+                        {rm}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                    Cari Peserta
+                  </label>
+                  <div className="relative">
+                    <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+                    <input
+                      type="text"
+                      value={monitoringSearch}
+                      onChange={e => setMonitoringSearch(e.target.value)}
+                      placeholder="Nama, NISN, kelas, ruang..."
+                      className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 font-semibold focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {(['ALL', 'LOCKED', 'IN_PROGRESS', 'SUBMITTED'] as const).map(st => {
+                  const labels: Record<typeof st, string> = {
+                    ALL: `Semua (${totalMonitored})`,
+                    LOCKED: `Terkunci (${lockedMonitored})`,
+                    IN_PROGRESS: `Sedang Ujian (${inProgressMonitored})`,
+                    SUBMITTED: `Selesai (${submittedMonitored})`,
+                  };
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setMonitoringStatusFilter(st)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        monitoringStatusFilter === st
+                          ? st === 'LOCKED'
+                            ? 'bg-rose-600 text-white'
+                            : st === 'IN_PROGRESS'
+                            ? 'bg-amber-600 text-white'
+                            : st === 'SUBMITTED'
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-900 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {labels[st]}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Live Monitoring Table */}
+            <div className="bg-white rounded-2xl border-2 border-slate-200 shadow-sm overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                      <th className="px-4 py-3">Peserta</th>
+                      <th className="px-4 py-3">Kelas &amp; Ruang</th>
+                      <th className="px-4 py-3">Ujian</th>
+                      <th className="px-4 py-3">Status &amp; Koneksi</th>
+                      <th className="px-4 py-3">Progres</th>
+                      <th className="px-4 py-3">Pelanggaran</th>
+                      <th className="px-4 py-3 text-right">Aksi Admin</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {filteredMonitoringSessions.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-10 text-center text-slate-500 font-semibold">
+                          Belum ada sesi peserta ujian yang sesuai filter saat ini.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredMonitoringSessions.map(sess => {
+                        const sch = schedules.find(sc => sc.id === sess.scheduleId);
+                        const schQCount = sch
+                          ? Array.isArray(sch.questionIds) && sch.questionIds.length > 0
+                            ? sch.questionIds.length
+                            : questionsList.filter(q => q.subjectId === sch.subjectId).length
+                          : 0;
+                        const answeredCount = Object.keys(sess.answers || {}).length;
+                        const isLocked = sess.status === 'LOCKED';
+                        const isLiveOnline =
+                          sess.status === 'IN_PROGRESS' &&
+                          sess.connectionStatus !== 'OFFLINE' &&
+                          Boolean(sess.lastSeenAt) &&
+                          nowTick - Number(sess.lastSeenAt || 0) <= 45000;
+
+                        return (
+                          <tr
+                            key={sess.id}
+                            className={
+                              isLocked
+                                ? 'bg-rose-50/80 hover:bg-rose-100/60'
+                                : 'hover:bg-slate-50'
+                            }
+                          >
+                            <td className="px-4 py-3">
+                              <div className="font-bold text-slate-900">{sess.studentName}</div>
+                              <div className="text-[11px] font-mono text-slate-500">
+                                NISN: {sess.studentNisn}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3">
+                              <span className="font-bold text-slate-800">{sess.studentClass}</span>
+                              <div className="text-[11px] text-slate-500">{sess.roomName}</div>
+                            </td>
+                            <td className="px-4 py-3">
+                              <div className="font-bold text-slate-800">
+                                {sch?.subjectName || sess.scheduleId}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate max-w-[180px]">
+                                {sch?.title || ''}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                                    isLocked
+                                      ? 'bg-rose-600 text-white animate-pulse'
+                                      : sess.status === 'SUBMITTED'
+                                      ? 'bg-emerald-700 text-white'
+                                      : 'bg-amber-500 text-white'
+                                  }`}
+                                >
+                                  {isLocked
+                                    ? 'TERKUNCI'
+                                    : sess.status === 'SUBMITTED'
+                                    ? 'SELESAI'
+                                    : 'AKTIF'}
+                                </span>
+                                {sess.status === 'IN_PROGRESS' && (
+                                  <span
+                                    className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                      isLiveOnline
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                                        : 'bg-amber-50 text-amber-800 border-amber-300'
+                                    }`}
+                                  >
+                                    {isLiveOnline ? (
+                                      <Wifi className="w-3 h-3" />
+                                    ) : (
+                                      <WifiOff className="w-3 h-3" />
+                                    )}
+                                    <span>{isLiveOnline ? 'Online' : 'Offline'}</span>
+                                  </span>
+                                )}
+                              </div>
+                              {sess.lastSeenAt && (
+                                <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                  Detak: {new Date(sess.lastSeenAt).toLocaleTimeString('id-ID')}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 font-mono font-bold text-slate-800">
+                              {answeredCount}
+                              {schQCount > 0 ? ` / ${schQCount}` : ' soal'}
+                              {sess.score !== undefined && sess.gradePercentage !== undefined && (
+                                <div className="text-[11px] text-blue-700">
+                                  Nilai: {sess.gradePercentage}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                className={`font-mono font-bold ${
+                                  (sess.violations || []).length > 0
+                                    ? 'text-rose-700'
+                                    : 'text-emerald-700'
+                                }`}
+                              >
+                                {(sess.violations || []).length}x
+                              </span>
+                              {(sess.unlockLog || []).length > 0 && (
+                                <div className="text-[10px] text-slate-500">
+                                  Unlock: {(sess.unlockLog || []).length}x
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                {isLocked && (
+                                  <button
+                                    type="button"
+                                    disabled={adminUnlocking}
+                                    onClick={() => {
+                                      setAdminUnlockError(null);
+                                      setAdminUnlockReason(
+                                        'Layar dibuka langsung oleh Administrator CBT'
+                                      );
+                                      setAdminUnlockModalSession(sess);
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] inline-flex items-center space-x-1 shadow-xs transition cursor-pointer"
+                                  >
+                                    <Unlock className="w-3.5 h-3.5" />
+                                    <span>Buka Kunci</span>
+                                  </button>
+                                )}
+                                {!isPanitiaMode && (sess.status === 'IN_PROGRESS' || sess.status === 'LOCKED') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setForceFinishError(null);
+                                      setForceFinishReason(
+                                        'Tes diselesaikan paksa (Force Close) oleh Administrator CBT sesuai progres terakhir'
+                                      );
+                                      setForceFinishModalSession(sess);
+                                    }}
+                                    title="Hanya Admin: Selesaikan tes sekarang & hitung nilai sesuai jawaban terakhir siswa"
+                                    className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] inline-flex items-center space-x-1 shadow-xs transition cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Selesaikan</span>
+                                  </button>
+                                )}
+                                {!isPanitiaMode && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setResetAttemptError(null);
+                                      setResetAttemptReason(
+                                        'Kendala perangkat peserta — pengerjaan direset mulai dari awal oleh Administrator CBT'
+                                      );
+                                      setResetAttemptModalSession(sess);
+                                    }}
+                                    title="Hanya Admin: Reset seluruh pengerjaan agar siswa dapat mengulang dari awal"
+                                    className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px] inline-flex items-center space-x-1 border border-rose-300 transition cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Reset Awal</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAdminUnlockError(null);
+                                    setAdminUnlockReason(
+                                      'Layar dibuka langsung oleh Administrator CBT'
+                                    );
+                                    setAdminUnlockModalSession(sess);
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-[11px] inline-flex items-center space-x-1 border border-slate-300 transition cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>Detail</span>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* TAB 5: VIOLATION ANALYTICS (RECHARTS TELEMETRY) */}
       {allowedTabSet.has('analitik') && activeTab === 'analitik' && (
@@ -6674,25 +7334,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* TAB 6: SERVER HEALTH & PERFORMANCE MONITORING */}
       {allowedTabSet.has('server_health') && activeTab === 'server_health' && (
         <div className="space-y-6">
-          <div className="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm space-y-4">
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-700 gap-3">
+          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-4 border-b border-slate-200 gap-3">
               <div>
                 <div className="flex items-center space-x-2">
-                  <div className="w-3 h-3 rounded-full bg-emerald-500 animate-ping" />
-                  <h3 className="font-bold text-base text-slate-900 dark:text-white">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+                  <h3 className="font-bold text-base text-slate-900">
                     Status Server CBT Real-Time
                   </h3>
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Sinkronisasi waktu, konsumsi sumber daya komputer server, dan kapasitas penampungan 500+ siswa.
+                <p className="text-xs text-slate-500 mt-1">
+                  Sinkronisasi waktu, konsumsi sumber daya komputer server, dan kapasitas penampungan peserta ujian.
                 </p>
               </div>
 
               <div className="flex items-center space-x-2">
-                <span className="px-3 py-1 bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 rounded-full font-mono font-bold text-xs">
+                <span className="px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full font-mono font-bold text-xs">
                   {health?.status === 'OPTIMAL' || health?.status === 'HEALTHY' ? 'NORMAL & STABIL' : (health?.status || 'ONLINE')}
                 </span>
-                <span className="text-xs text-slate-400 font-mono">
+                <span className="text-xs text-slate-500 font-mono tabular-nums">
                   Port: 3000
                 </span>
               </div>
@@ -6701,86 +7361,86 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {/* Gauges & Metric Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               {/* RAM Usage */}
-              <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-500">
                   <span className="font-semibold flex items-center space-x-1.5">
                     <HardDrive className="w-4 h-4 text-purple-500" />
                     <span>Pemakaian RAM</span>
                   </span>
-                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                  <span className="font-mono font-bold text-slate-800 tabular-nums">
                     {health ? `${health.memoryUsageMB} MB` : '184 MB'}
                   </span>
                 </div>
-                <div className="w-full bg-slate-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden">
+                <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
                   <div
                     className="bg-purple-600 h-full rounded-full transition-all duration-500"
                     style={{ width: `${Math.min(100, Math.round(((health?.memoryUsageMB || 180) / (health?.totalMemoryMB || 1024)) * 100))}%` }}
                   />
                 </div>
-                <div className="text-[10px] text-slate-400 flex justify-between">
+                <div className="text-[10px] text-slate-500 flex justify-between tabular-nums">
                   <span>Alokasi Heap Node.js</span>
                   <span>Maks: {health?.totalMemoryMB || 1024} MB</span>
                 </div>
               </div>
 
               {/* CPU Load */}
-              <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-500">
                   <span className="font-semibold flex items-center space-x-1.5">
                     <Cpu className="w-4 h-4 text-blue-500" />
                     <span>Beban CPU</span>
                   </span>
-                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                  <span className="font-mono font-bold text-slate-800 tabular-nums">
                     {health ? `${health.cpuUsagePct}%` : '8%'}
                   </span>
                 </div>
-                <div className="w-full bg-slate-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden">
+                <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
                   <div
                     className="bg-blue-600 h-full rounded-full transition-all duration-500"
                     style={{ width: `${health?.cpuUsagePct || 8}%` }}
                   />
                 </div>
-                <div className="text-[10px] text-slate-400 flex justify-between">
+                <div className="text-[10px] text-slate-500 flex justify-between">
                   <span>Quad-Core Virtual</span>
                   <span>Optimal (&lt;70%)</span>
                 </div>
               </div>
 
               {/* Latency */}
-              <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-500">
                   <span className="font-semibold flex items-center space-x-1.5">
                     <Wifi className="w-4 h-4 text-emerald-500" />
                     <span>Latensi Jaringan</span>
                   </span>
-                  <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                  <span className="font-mono font-bold text-emerald-600 tabular-nums">
                     {health ? `${health.latencyMs} ms` : '12 ms'}
                   </span>
                 </div>
-                <div className="w-full bg-slate-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden">
+                <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
                   <div className="bg-emerald-500 h-full rounded-full" style={{ width: '15%' }} />
                 </div>
-                <div className="text-[10px] text-slate-400 flex justify-between">
+                <div className="text-[10px] text-slate-500 flex justify-between">
                   <span>Waktu Respons API</span>
                   <span>Sangat Cepat</span>
                 </div>
               </div>
 
               {/* Server Uptime */}
-              <div className="p-4 bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 space-y-2">
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between text-xs text-slate-500">
                   <span className="font-semibold flex items-center space-x-1.5">
                     <Clock className="w-4 h-4 text-amber-500" />
                     <span>Server Uptime</span>
                   </span>
-                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                  <span className="font-mono font-bold text-slate-800 tabular-nums">
                     {health ? `${Math.floor(health.uptimeSeconds / 60)} menit` : 'Aktif'}
                   </span>
                 </div>
-                <div className="w-full bg-slate-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden">
+                <div className="w-full bg-slate-200 h-2 rounded-full overflow-hidden">
                   <div className="bg-amber-500 h-full rounded-full" style={{ width: '100%' }} />
                 </div>
-                <div className="text-[10px] text-slate-400 flex justify-between">
+                <div className="text-[10px] text-slate-500 flex justify-between">
                   <span>NTP Sync</span>
                   <span>Sinkron Presisi</span>
                 </div>
@@ -6788,34 +7448,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Server Architecture Details */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-4 border-t border-slate-200 dark:border-slate-700 text-xs">
-              <div className="p-4 bg-purple-50/50 dark:bg-purple-950/20 rounded-xl border border-purple-200 dark:border-purple-800/50 space-y-1">
-                <div className="font-bold text-purple-900 dark:text-purple-200 flex items-center space-x-1.5">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-4 border-t border-slate-200 text-xs">
+              <div className="p-4 bg-purple-50/60 rounded-xl border border-purple-200 space-y-1">
+                <div className="font-bold text-purple-900 flex items-center space-x-1.5">
                   <Server className="w-4 h-4 text-purple-600" />
                   <span>Kapasitas Database Terpusat</span>
                 </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Arsitektur database gratis berbasis in-memory persistent store berkinerja tinggi, mampu menampung <b>{totalStudents} siswa</b> (kapasitas 1.000+ serentak) tanpa latensi write disk.
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Arsitektur database terpusat berkinerja tinggi, mampu menampung <b>{totalStudents} siswa</b> secara serentak tanpa hambatan sinkronisasi.
                 </p>
               </div>
 
-              <div className="p-4 bg-blue-50/50 dark:bg-blue-950/20 rounded-xl border border-blue-200 dark:border-blue-800/50 space-y-1">
-                <div className="font-bold text-blue-900 dark:text-blue-200 flex items-center space-x-1.5">
+              <div className="p-4 bg-blue-50/60 rounded-xl border border-blue-200 space-y-1">
+                <div className="font-bold text-blue-900 flex items-center space-x-1.5">
                   <Activity className="w-4 h-4 text-blue-600" />
                   <span>Koneksi Peserta Aktif</span>
                 </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Saat ini terdapat <b>{health?.activeSessions || sessions.filter(s => s.status === 'IN_PROGRESS').length} siswa online</b> mengerjakan soal secara real-time dari seluruh ruang lab komputer.
+                <p className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
+                  Saat ini terdapat <b>{health?.activeSessions || sessions.filter(s => s.status === 'IN_PROGRESS').length} siswa online</b> mengerjakan soal secara real-time dari seluruh ruang ujian.
                 </p>
               </div>
 
-              <div className="p-4 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl border border-emerald-200 dark:border-emerald-800/50 space-y-1">
-                <div className="font-bold text-emerald-900 dark:text-emerald-200 flex items-center space-x-1.5">
+              <div className="p-4 bg-emerald-50/60 rounded-xl border border-emerald-200 space-y-1">
+                <div className="font-bold text-emerald-900 flex items-center space-x-1.5">
                   <ShieldAlert className="w-4 h-4 text-emerald-600" />
                   <span>Mesin Proctoring AI</span>
                 </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Proctoring snapshot dianalisis secara server-side tanpa membebani gadget siswa berspesifikasi rendah (RAM 1GB / 2GB ponsel lancar).
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Analisis pengawasan berjalan efisien sehingga tetap lancar pada perangkat berspesifikasi rendah.
                 </p>
               </div>
             </div>
@@ -7210,6 +7870,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <b className="text-slate-900 break-all">{firebaseConfigMeta.authDomain}</b>
                         </div>
                       </div>
+
+                      {(() => {
+                        const diag = getFirebaseDomainDiagnostics();
+                        return (
+                          <div className="mt-2 p-2.5 bg-white/90 rounded-lg border border-amber-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                            <div className="space-y-0.5 text-slate-700">
+                              <div>
+                                Host Aktif: <b className="font-mono text-slate-900">{diag.currentHost || '-'}</b> · Target Vercel:{' '}
+                                <b className="font-mono text-blue-700">{diag.expectedVercelHost}</b>
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                Pastikan domain <span className="font-mono">{diag.expectedVercelHost}</span> terdaftar di Authorized Domains Firebase Auth agar login Google dari Vercel berjalan lancar.
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <a
+                                href={diag.firebaseConsoleAuthUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-semibold text-[10px] border border-amber-300 transition"
+                              >
+                                Authorized Domains ↗
+                              </a>
+                              <a
+                                href={diag.firebaseConsoleFirestoreUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-[10px] border border-slate-300 transition"
+                              >
+                                Console Firestore ↗
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Google Admin Auth for Cloud Firestore Writes */}
@@ -9022,14 +9717,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   <label
                     className={`flex items-start space-x-3 p-3 rounded-xl border-2 cursor-pointer transition ${
-                      newSch.autoScheduleMode || !config.useSessionSystem
+                      newSch.autoScheduleMode !== false || !config.useSessionSystem
                         ? 'border-amber-500 bg-amber-50/70'
                         : 'border-indigo-300 bg-indigo-50/50'
                     }`}
                   >
                     <input
                       type="checkbox"
-                      checked={Boolean(newSch.autoScheduleMode || !config.useSessionSystem)}
+                      checked={newSch.autoScheduleMode !== false || !config.useSessionSystem}
                       disabled={!config.useSessionSystem}
                       onChange={e =>
                         setNewSch({
@@ -9041,20 +9736,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     />
                     <div className="flex-1 text-xs">
                       <div className="flex items-center justify-between font-bold text-slate-900">
-                        <span>⚡ Aktifkan Otomatis Sesuai Waktu Mulai & Selesai</span>
+                        <span>⚡ Aktifkan Otomatis Sesuai Waktu Mulai &amp; Selesai</span>
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] text-white ${
-                            newSch.autoScheduleMode || !config.useSessionSystem
+                            newSch.autoScheduleMode !== false || !config.useSessionSystem
                               ? 'bg-amber-600'
                               : 'bg-indigo-600'
                           }`}
                         >
-                          {newSch.autoScheduleMode || !config.useSessionSystem ? 'OTOMATIS AKTIF' : 'MANUAL'}
+                          {newSch.autoScheduleMode !== false || !config.useSessionSystem ? 'OTOMATIS AKTIF' : 'MANUAL'}
                         </span>
                       </div>
                       <p className="text-[11px] text-slate-700 mt-1 leading-relaxed">
-                        {newSch.autoScheduleMode || !config.useSessionSystem
-                          ? 'Jadwal otomatis berubah menjadi AKTIF tepat saat memasuki tanggal & jam mulai di atas, sekaligus otomatis merilis Token Ujian.'
+                        {newSch.autoScheduleMode !== false || !config.useSessionSystem
+                          ? 'Jadwal otomatis berubah menjadi AKTIF dan merilis token tepat saat memasuki tanggal & jam mulai di atas tanpa menunggu Admin login.'
                           : 'Jadwal menggunakan kendali manual Admin/Pengawas serta pembagian shift Sistem Sesi.'}
                       </p>
                     </div>
@@ -9067,8 +9762,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">Sesi Ujian:</label>
                   <select
-                    disabled={!config.useSessionSystem || Boolean(newSch.autoScheduleMode)}
-                    value={config.useSessionSystem && !newSch.autoScheduleMode ? (newSch.sessionShift || 'Sesi 1') : 'Sesi 0'}
+                    disabled={!config.useSessionSystem}
+                    value={config.useSessionSystem ? (newSch.sessionShift || 'Sesi 1') : 'Sesi 0'}
                     onChange={e => {
                       const chosenShift = e.target.value;
                       const matchedSession = activeSessionScheduleList.find(s => s.sessionKey === chosenShift);
@@ -9082,7 +9777,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     }}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50 font-semibold text-xs disabled:opacity-60"
                   >
-                    {!config.useSessionSystem || newSch.autoScheduleMode ? (
+                    {!config.useSessionSystem ? (
                       <option value="Sesi 0">Otomatis Waktu (Tanpa Shift)</option>
                     ) : (
                       <>
@@ -11257,6 +11952,390 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* ADMIN SESSION DETAIL & SCREEN UNLOCK MODAL */}
+      {adminUnlockModalSession && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-lg w-full bg-white rounded-3xl p-6 border-2 border-slate-300 shadow-2xl space-y-5">
+            <div className="flex items-start justify-between pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-base font-black text-slate-900">
+                  Log Aktivitas &amp; Buka Kunci Layar (Admin)
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {adminUnlockModalSession.studentName} ({adminUnlockModalSession.studentClass} •{' '}
+                  {adminUnlockModalSession.roomName}) • NISN:{' '}
+                  <b>{adminUnlockModalSession.studentNisn}</b>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminUnlockError(null);
+                  setAdminUnlockModalSession(null);
+                }}
+                className="text-slate-500 hover:text-slate-800 font-bold p-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-xs font-bold text-slate-900">
+                Riwayat Pelanggaran ({(adminUnlockModalSession.violations || []).length}x):
+              </span>
+              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 max-h-44 overflow-y-auto space-y-2 font-mono text-xs">
+                {(adminUnlockModalSession.violations || []).length === 0 ? (
+                  <div className="text-emerald-700 text-xs py-2 text-center font-bold">
+                    ✓ Tidak ada pelanggaran yang tercatat pada sesi ini.
+                  </div>
+                ) : (
+                  adminUnlockModalSession.violations.map((v, idx) => (
+                    <div
+                      key={v.id || idx}
+                      className="text-slate-800 border-b border-slate-200 last:border-0 pb-1.5"
+                    >
+                      <div className="flex items-center space-x-2 text-[11px] text-rose-700 font-bold">
+                        <span>● {v.type}</span>
+                        <span className="text-slate-500 font-semibold">
+                          ({new Date(v.timestamp).toLocaleTimeString('id-ID')})
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-800 mt-0.5">{v.message}</div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {(adminUnlockModalSession.unlockLog || []).length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-xs text-amber-900 space-y-1 max-h-28 overflow-y-auto">
+                <div className="font-bold">
+                  Riwayat Pembukaan Kunci ({adminUnlockModalSession.unlockLog.length}x):
+                </div>
+                {adminUnlockModalSession.unlockLog.map((u, idx) => (
+                  <div key={idx} className="text-[11px]">
+                    • {new Date(u.unlockedAt).toLocaleTimeString('id-ID')} — <b>{u.unlockedBy}</b>:{' '}
+                    {u.reason}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-900">
+                Catatan / Alasan Buka Kunci Admin:
+              </label>
+              <input
+                type="text"
+                value={adminUnlockReason}
+                onChange={e => setAdminUnlockReason(e.target.value)}
+                placeholder="Contoh: Layar dibuka langsung oleh Administrator CBT"
+                className="w-full px-3.5 py-2.5 text-xs rounded-xl border-2 border-slate-300 bg-white text-slate-900 font-semibold focus:outline-none focus:border-emerald-600"
+              />
+            </div>
+
+            {adminUnlockError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-900 font-semibold flex items-center space-x-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{adminUnlockError}</span>
+              </div>
+            )}
+
+            <div className="space-y-2.5 pt-1">
+              <div className="flex space-x-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdminUnlockError(null);
+                    setAdminUnlockModalSession(null);
+                  }}
+                  className="flex-1 py-2.5 rounded-xl border-2 border-slate-300 text-slate-800 font-bold text-xs hover:bg-slate-100 transition cursor-pointer"
+                >
+                  Tutup
+                </button>
+                <button
+                  type="button"
+                  disabled={adminUnlocking}
+                  onClick={() => handleAdminUnlockStudent(adminUnlockModalSession, adminUnlockReason)}
+                  className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center space-x-1.5 transition shadow-sm disabled:opacity-50 cursor-pointer"
+                >
+                  <Unlock className="w-4 h-4" />
+                  <span>
+                    {adminUnlocking
+                      ? 'Membuka Kunci...'
+                      : adminUnlockModalSession.status === 'SUBMITTED'
+                      ? 'Aktifkan Ulang Sesi'
+                      : 'Buka Kunci Layar Siswa'}
+                  </span>
+                </button>
+              </div>
+
+              {!isPanitiaMode && (
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-200">
+                  {(adminUnlockModalSession.status === 'IN_PROGRESS' ||
+                    adminUnlockModalSession.status === 'LOCKED') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForceFinishError(null);
+                        setForceFinishReason(
+                          'Tes diselesaikan paksa (Force Close) oleh Administrator CBT sesuai progres terakhir'
+                        );
+                        setForceFinishModalSession(adminUnlockModalSession);
+                      }}
+                      className="flex-1 py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs inline-flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Selesaikan Paksa (Force Close)</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetAttemptError(null);
+                      setResetAttemptReason(
+                        'Kendala perangkat peserta — pengerjaan direset mulai dari awal oleh Administrator CBT'
+                      );
+                      setResetAttemptModalSession(adminUnlockModalSession);
+                    }}
+                    className="flex-1 py-2 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs inline-flex items-center justify-center space-x-1.5 border border-rose-300 transition cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset Pengerjaan Dari Awal</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADMIN-ONLY MODAL: FORCE CLOSE EXAM SESSION */}
+      {!isPanitiaMode && forceFinishModalSession && (() => {
+        const targetSch = schedules.find(sc => sc.id === forceFinishModalSession.scheduleId);
+        const totalQ = targetSch
+          ? Array.isArray(targetSch.questionIds) && targetSch.questionIds.length > 0
+            ? targetSch.questionIds.length
+            : questionsList.filter(q => q.subjectId === targetSch.subjectId).length
+          : 0;
+        const answeredCount = Object.keys(forceFinishModalSession.answers || {}).length;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="max-w-md w-full bg-white rounded-3xl p-6 border-2 border-amber-400 shadow-2xl space-y-5">
+              <div className="flex items-start justify-between pb-3 border-b border-slate-200">
+                <div className="flex items-start space-x-3">
+                  <div className="p-2.5 rounded-2xl bg-amber-100 text-amber-700 shrink-0">
+                    <CheckCircle2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <span className="inline-block px-2 py-0.5 rounded-md bg-purple-100 text-purple-800 text-[10px] font-black uppercase tracking-wide mb-1">
+                      Khusus Administrator
+                    </span>
+                    <h3 className="text-base font-black text-slate-900">
+                      Selesaikan Paksa Tes (Force Close)
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {forceFinishModalSession.studentName} · NISN{' '}
+                      <b>{forceFinishModalSession.studentNisn}</b>
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (forceFinishLoading) return;
+                    setForceFinishError(null);
+                    setForceFinishModalSession(null);
+                  }}
+                  className="text-slate-500 hover:text-slate-800 font-bold p-1 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Mata Pelajaran:</span>
+                  <span className="font-bold text-slate-900">
+                    {targetSch?.subjectName || forceFinishModalSession.scheduleId}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Progres Jawaban Terakhir:</span>
+                  <span className="font-mono font-bold text-amber-700">
+                    {answeredCount}
+                    {totalQ > 0 ? ` / ${totalQ}` : ''} soal terjawab
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Status Sesi Saat Ini:</span>
+                  <span className="font-bold text-slate-800">
+                    {forceFinishModalSession.status === 'LOCKED' ? 'TERKUNCI' : 'SEDANG MENGERJAKAN'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 text-xs text-amber-900 leading-relaxed">
+                Sistem akan langsung mengakhiri sesi ujian siswa ini dan menghitung <b>skor/nilai akhir secara otomatis berdasarkan jawaban terakhir yang telah tersimpan</b>. Layar ujian di perangkat siswa akan otomatis beralih ke status Selesai.
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-900">
+                  Catatan / Alasan Force Close (Admin):
+                </label>
+                <input
+                  type="text"
+                  value={forceFinishReason}
+                  onChange={e => setForceFinishReason(e.target.value)}
+                  placeholder="Contoh: Waktu sesi berakhir / perangkat peserta terputus"
+                  className="w-full px-3.5 py-2.5 text-xs rounded-xl border-2 border-slate-300 bg-white text-slate-900 font-semibold focus:outline-none focus:border-amber-600"
+                />
+              </div>
+
+              {forceFinishError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-900 font-semibold flex items-center space-x-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{forceFinishError}</span>
+                </div>
+              )}
+
+              <div className="flex space-x-3 pt-1">
+                <button
+                  type="button"
+                  disabled={forceFinishLoading}
+                  onClick={() => {
+                    setForceFinishError(null);
+                    setForceFinishModalSession(null);
+                  }}
+                  className="flex-1 py-2.5 rounded-xl border-2 border-slate-300 text-slate-800 font-bold text-xs hover:bg-slate-100 transition cursor-pointer disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={forceFinishLoading}
+                  onClick={handleAdminForceFinishStudent}
+                  className="flex-1 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center space-x-1.5 transition shadow-sm disabled:opacity-50 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>{forceFinishLoading ? 'Menyelesaikan...' : 'Selesaikan & Hitung Skor'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ADMIN-ONLY MODAL: RESET ATTEMPT FROM SCRATCH */}
+      {!isPanitiaMode && resetAttemptModalSession && (() => {
+        const targetSch = schedules.find(sc => sc.id === resetAttemptModalSession.scheduleId);
+        const answeredCount = Object.keys(resetAttemptModalSession.answers || {}).length;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="max-w-md w-full bg-white rounded-3xl p-6 border-2 border-rose-400 shadow-2xl space-y-5">
+              <div className="flex items-start justify-between pb-3 border-b border-slate-200">
+                <div className="flex items-start space-x-3">
+                  <div className="p-2.5 rounded-2xl bg-rose-100 text-rose-700 shrink-0">
+                    <RotateCcw className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <span className="inline-block px-2 py-0.5 rounded-md bg-purple-100 text-purple-800 text-[10px] font-black uppercase tracking-wide mb-1">
+                      Khusus Administrator
+                    </span>
+                    <h3 className="text-base font-black text-slate-900">
+                      Reset Pengerjaan Mulai Dari Awal
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {resetAttemptModalSession.studentName} · NISN{' '}
+                      <b>{resetAttemptModalSession.studentNisn}</b>
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (resetAttemptLoading) return;
+                    setResetAttemptError(null);
+                    setResetAttemptModalSession(null);
+                  }}
+                  className="text-slate-500 hover:text-slate-800 font-bold p-1 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Mata Pelajaran:</span>
+                  <span className="font-bold text-slate-900">
+                    {targetSch?.subjectName || resetAttemptModalSession.scheduleId}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Kelas / Ruangan:</span>
+                  <span className="font-bold text-slate-800">
+                    {resetAttemptModalSession.studentClass} · {resetAttemptModalSession.roomName}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Jawaban Tersimpan Saat Ini:</span>
+                  <span className="font-mono font-bold text-slate-800">{answeredCount} soal</span>
+                </div>
+              </div>
+
+              <div className="bg-rose-50 border border-rose-300 rounded-2xl p-3.5 text-xs text-rose-900 leading-relaxed">
+                <b>Perhatian:</b> Tindakan ini hanya dapat dilakukan oleh Administrator dan akan menghapus seluruh jawaban, nilai, log pelanggaran, serta sisa waktu pada sesi ini. Siswa dapat langsung masuk kembali (pada perangkat baru maupun perangkat yang diperbaiki) dan mengerjakan ujian <b>dari awal dengan durasi waktu penuh</b>.
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-900">
+                  Alasan Reset Pengerjaan (Admin):
+                </label>
+                <input
+                  type="text"
+                  value={resetAttemptReason}
+                  onChange={e => setResetAttemptReason(e.target.value)}
+                  placeholder="Contoh: Kendala perangkat siswa / pindah komputer"
+                  className="w-full px-3.5 py-2.5 text-xs rounded-xl border-2 border-slate-300 bg-white text-slate-900 font-semibold focus:outline-none focus:border-rose-600"
+                />
+              </div>
+
+              {resetAttemptError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-900 font-semibold flex items-center space-x-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{resetAttemptError}</span>
+                </div>
+              )}
+
+              <div className="flex space-x-3 pt-1">
+                <button
+                  type="button"
+                  disabled={resetAttemptLoading}
+                  onClick={() => {
+                    setResetAttemptError(null);
+                    setResetAttemptModalSession(null);
+                  }}
+                  className="flex-1 py-2.5 rounded-xl border-2 border-slate-300 text-slate-800 font-bold text-xs hover:bg-slate-100 transition cursor-pointer disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={resetAttemptLoading}
+                  onClick={handleAdminResetAttemptStudent}
+                  className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center justify-center space-x-1.5 transition shadow-sm disabled:opacity-50 cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>{resetAttemptLoading ? 'Mereset Sesi...' : 'Ya, Reset Mulai Dari Awal'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
 
     {/* DEDICATED A4 PRECISION MULTI-PAGE PRINT SHEET (ALL PARTICIPANTS, NO CARD SPLIT) */}

@@ -229,8 +229,16 @@ class Database {
       if (existingPath) {
         const raw = fs.readFileSync(existingPath, 'utf-8');
         const parsed = JSON.parse(raw);
-        // Ensure all required tables and rich questions exist
-        if (parsed.students && parsed.students.length > 0 && parsed.questions && parsed.questions.some((q: any) => q.type === 'menjodohkan')) {
+        // Ensure all required tables exist (support any populated database exported or edited in AI Studio)
+        if (
+          parsed &&
+          Array.isArray(parsed.students) &&
+          Array.isArray(parsed.questions) &&
+          (parsed.students.length > 0 ||
+            parsed.questions.length > 0 ||
+            (Array.isArray(parsed.schedules) && parsed.schedules.length > 0) ||
+            (Array.isArray(parsed.teachers) && parsed.teachers.length > 0))
+        ) {
           if (!parsed.schoolProfile) parsed.schoolProfile = initialSchoolProfile;
           if (!parsed.schoolProfile.schoolLogo) parsed.schoolProfile.schoolLogo = initialSchoolProfile.schoolLogo;
           if (!parsed.schoolProfile.dinasLogo) parsed.schoolProfile.dinasLogo = initialSchoolProfile.dinasLogo;
@@ -522,8 +530,18 @@ class Database {
       return envSecret;
     }
     if (!this.data.authSecret || typeof this.data.authSecret !== 'string' || this.data.authSecret.length < 32) {
-      this.data.authSecret = crypto.randomBytes(32).toString('hex');
-      this.saveData(this.data);
+      if (IS_SERVERLESS) {
+        const seedSource = [
+          provisionedFirebase?.projectId || 'cbt-smpn2-situraja',
+          provisionedFirebase?.firestoreDatabaseId || '(default)',
+          provisionedFirebase?.apiKey || 'cbt-smartguard-vercel',
+          process.env.VERCEL_PROJECT_ID || '',
+        ].join('|');
+        this.data.authSecret = crypto.createHash('sha256').update(seedSource).digest('hex');
+      } else {
+        this.data.authSecret = crypto.randomBytes(32).toString('hex');
+        this.saveData(this.data);
+      }
     }
     return this.data.authSecret;
   }
@@ -1065,10 +1083,16 @@ class Database {
     return t;
   }
 
-  public bulkImportTeachers(newTeachers: Teacher[]): { inserted: number; skipped: number; totalNow: number } {
+  public bulkImportTeachers(newTeachers: Teacher[]): {
+    inserted: number;
+    skipped: number;
+    totalNow: number;
+    insertedTeachers: Teacher[];
+  } {
     const existingNips = new Set(this.data.teachers.map(t => String(t.nip || '').trim()).filter(Boolean));
     let inserted = 0;
     let skipped = 0;
+    const insertedTeachers: Teacher[] = [];
 
     for (const tch of newTeachers) {
       const cleanNip = String(tch.nip || '').trim();
@@ -1079,6 +1103,7 @@ class Database {
       if (!existingNips.has(cleanNip)) {
         this.data.teachers.push(tch);
         existingNips.add(cleanNip);
+        insertedTeachers.push(tch);
         inserted++;
       } else {
         skipped++;
@@ -1086,7 +1111,7 @@ class Database {
     }
 
     this.persist();
-    return { inserted, skipped, totalNow: this.data.teachers.length };
+    return { inserted, skipped, totalNow: this.data.teachers.length, insertedTeachers };
   }
 
   public updateTeacher(id: string, patch: Partial<Teacher>): Teacher | null {
@@ -1239,20 +1264,26 @@ class Database {
     return student;
   }
 
-  public bulkImportStudents(newStudents: Student[]): { inserted: number; totalNow: number } {
+  public bulkImportStudents(newStudents: Student[]): {
+    inserted: number;
+    totalNow: number;
+    insertedStudents: Student[];
+  } {
     const existingNisns = new Set(this.data.students.map(s => s.nisn));
     let inserted = 0;
+    const insertedStudents: Student[] = [];
 
     for (const std of newStudents) {
       if (!existingNisns.has(std.nisn)) {
         this.data.students.push(std);
         existingNisns.add(std.nisn);
+        insertedStudents.push(std);
         inserted++;
       }
     }
 
     this.persist();
-    return { inserted, totalNow: this.data.students.length };
+    return { inserted, totalNow: this.data.students.length, insertedStudents };
   }
 
   public deleteStudent(id: string): boolean {
@@ -2688,30 +2719,96 @@ class Database {
     };
   }
 
-  public getBackupPayload(): {
+  public getBackupPayload(options?: {
+    scope?: string;
+    offset?: number;
+    limit?: number;
+  }): {
     appName: string;
     schoolName: string;
     backupVersion: string;
     exportedAt: string;
+    scope?: string;
+    total?: number;
+    offset?: number;
+    limit?: number;
+    hasMore?: boolean;
     summary: DatabaseBackupSummary;
-    data: DatabaseSchema;
+    data: Partial<DatabaseSchema>;
   } {
+    const summary: DatabaseBackupSummary = {
+      studentsCount: this.data.students.length,
+      questionsCount: this.data.questions.length,
+      classesCount: (this.data.classes || []).length,
+      subjectsCount: this.data.subjects.length,
+      schedulesCount: this.data.schedules.length,
+      sessionsCount: this.data.sessions.length,
+      teachersCount: this.data.teachers.length,
+      proctorsCount: this.data.proctors.length,
+      roomsCount: (this.data.rooms || []).length,
+    };
+
+    const scope = options?.scope ? String(options.scope).trim() : '';
+    const offset = Math.max(0, Number(options?.offset) || 0);
+    const limit = Number(options?.limit) > 0 ? Math.min(2000, Number(options?.limit)) : 0;
+
+    if (scope === 'meta') {
+      return {
+        appName: 'CBT Asesmen Siswa SMP Negeri 2 Situraja',
+        schoolName: this.data.schoolProfile?.name || 'SMP Negeri 2 Situraja',
+        backupVersion: '2.5.0',
+        exportedAt: new Date().toISOString(),
+        scope: 'meta',
+        summary,
+        data: {
+          config: this.data.config,
+          schoolProfile: this.data.schoolProfile,
+          dbConfig: this.data.dbConfig,
+        },
+      };
+    }
+
+    const arrayScopes = new Set([
+      'rooms',
+      'classes',
+      'subjects',
+      'teachers',
+      'proctors',
+      'students',
+      'questions',
+      'schedules',
+      'sessions',
+      'broadcasts',
+    ]);
+
+    if (scope && arrayScopes.has(scope)) {
+      const fullList: any[] = Array.isArray((this.data as any)[scope]) ? (this.data as any)[scope] : [];
+      const total = fullList.length;
+      const sliced = limit > 0 ? fullList.slice(offset, offset + limit) : fullList.slice(offset);
+      const hasMore = limit > 0 ? offset + sliced.length < total : false;
+      return {
+        appName: 'CBT Asesmen Siswa SMP Negeri 2 Situraja',
+        schoolName: this.data.schoolProfile?.name || 'SMP Negeri 2 Situraja',
+        backupVersion: '2.5.0',
+        exportedAt: new Date().toISOString(),
+        scope,
+        total,
+        offset,
+        limit: limit || total,
+        hasMore,
+        summary,
+        data: {
+          [scope]: sliced,
+        },
+      };
+    }
+
     return {
       appName: 'CBT Asesmen Siswa SMP Negeri 2 Situraja',
       schoolName: this.data.schoolProfile?.name || 'SMP Negeri 2 Situraja',
       backupVersion: '2.5.0',
       exportedAt: new Date().toISOString(),
-      summary: {
-        studentsCount: this.data.students.length,
-        questionsCount: this.data.questions.length,
-        classesCount: (this.data.classes || []).length,
-        subjectsCount: this.data.subjects.length,
-        schedulesCount: this.data.schedules.length,
-        sessionsCount: this.data.sessions.length,
-        teachersCount: this.data.teachers.length,
-        proctorsCount: this.data.proctors.length,
-        roomsCount: (this.data.rooms || []).length,
-      },
+      summary,
       data: {
         config: this.data.config,
         schoolProfile: this.data.schoolProfile,
@@ -2760,6 +2857,25 @@ class Database {
     }
   }
 
+  private upsertCollectionRecords(key: keyof DatabaseSchema, incomingList: any[]) {
+    const existingList: any[] = Array.isArray((this.data as any)[key]) ? [...(this.data as any)[key]] : [];
+    const byId = new Map<string, number>();
+    existingList.forEach((item, idx) => {
+      if (item?.id) byId.set(String(item.id), idx);
+    });
+    for (const inc of incomingList) {
+      if (!inc || !inc.id) continue;
+      const idx = byId.get(String(inc.id));
+      if (idx !== undefined) {
+        existingList[idx] = { ...existingList[idx], ...inc };
+      } else {
+        byId.set(String(inc.id), existingList.length);
+        existingList.push(inc);
+      }
+    }
+    (this.data as any)[key] = existingList;
+  }
+
   public restoreFromBackup(payload: any): {
     success: boolean;
     message: string;
@@ -2769,11 +2885,33 @@ class Database {
       throw new Error('Payload file backup kosong atau tidak valid');
     }
 
-    // Support payload wrapped in .data or direct object
+    // Support payload wrapped in .data or direct object, plus chunked restore
+    const isChunked = Boolean(payload.chunked || payload.partial);
+    const appendSet = new Set<string>(Array.isArray(payload.appendCollections) ? payload.appendCollections : []);
     const targetData = { ...(payload.data ? payload.data : payload) };
 
-    if (!Array.isArray(targetData.students) && !Array.isArray(targetData.questions)) {
+    const recognizedKeys = [
+      'config',
+      'schoolProfile',
+      'dbConfig',
+      'rooms',
+      'classes',
+      'subjects',
+      'teachers',
+      'proctors',
+      'students',
+      'questions',
+      'schedules',
+      'sessions',
+      'broadcasts',
+    ];
+    const hasAnyRecognizedKey = recognizedKeys.some(k => targetData[k] !== undefined);
+
+    if (!isChunked && !Array.isArray(targetData.students) && !Array.isArray(targetData.questions)) {
       throw new Error('Format file backup tidak sesuai (Data siswa/soal tidak ditemukan)');
+    }
+    if (!hasAnyRecognizedKey) {
+      throw new Error('Payload pemulihan tidak memiliki data CBT yang valid');
     }
 
     this.preserveStaffAndStudentPasswords(targetData);
@@ -2782,16 +2920,22 @@ class Database {
     if (targetData.schoolProfile) this.data.schoolProfile = { ...this.data.schoolProfile, ...targetData.schoolProfile };
     if (this.data.schoolProfile?.schoolLogo) this.data.config.schoolLogo = this.data.schoolProfile.schoolLogo;
     if (this.data.schoolProfile?.dinasLogo) this.data.config.dinasLogo = this.data.schoolProfile.dinasLogo;
-    if (Array.isArray(targetData.rooms)) this.data.rooms = targetData.rooms;
-    if (Array.isArray(targetData.classes)) this.data.classes = targetData.classes;
-    if (Array.isArray(targetData.subjects)) this.data.subjects = targetData.subjects;
-    if (Array.isArray(targetData.teachers)) this.data.teachers = targetData.teachers;
-    if (Array.isArray(targetData.proctors)) this.data.proctors = targetData.proctors;
-    if (Array.isArray(targetData.students)) this.data.students = targetData.students;
-    if (Array.isArray(targetData.questions)) this.data.questions = targetData.questions;
-    if (Array.isArray(targetData.schedules)) this.data.schedules = targetData.schedules;
-    if (Array.isArray(targetData.sessions)) this.data.sessions = targetData.sessions;
-    if (Array.isArray(targetData.broadcasts)) this.data.broadcasts = targetData.broadcasts;
+
+    const arrayKeys: (keyof Pick<
+      DatabaseSchema,
+      'rooms' | 'classes' | 'subjects' | 'teachers' | 'proctors' | 'students' | 'questions' | 'schedules' | 'sessions' | 'broadcasts'
+    >)[] = ['rooms', 'classes', 'subjects', 'teachers', 'proctors', 'students', 'questions', 'schedules', 'sessions', 'broadcasts'];
+
+    for (const key of arrayKeys) {
+      const list = targetData[key];
+      if (!Array.isArray(list)) continue;
+      if (appendSet.has(key)) {
+        this.upsertCollectionRecords(key, list);
+      } else {
+        (this.data as any)[key] = list;
+      }
+    }
+
     if (targetData.dbConfig) {
       const nextDbCfg = { ...targetData.dbConfig };
       if (nextDbCfg.password === '••••••••' || nextDbCfg.password === '••••••••••••') {
@@ -2823,6 +2967,7 @@ class Database {
     data?: Partial<DatabaseSchema>;
     replacedCollections?: string[];
     upsertCollections?: string[];
+    appendCollections?: string[];
   }): {
     success: boolean;
     updatedKeys: string[];
@@ -2836,7 +2981,10 @@ class Database {
     this.preserveStaffAndStudentPasswords(targetData);
 
     const replacedSet = new Set(Array.isArray(payload?.replacedCollections) ? payload.replacedCollections : []);
-    const upsertSet = new Set(Array.isArray(payload?.upsertCollections) ? payload.upsertCollections : []);
+    const upsertSet = new Set([
+      ...(Array.isArray(payload?.upsertCollections) ? payload.upsertCollections : []),
+      ...(Array.isArray(payload?.appendCollections) ? payload.appendCollections : []),
+    ]);
     const updatedKeys: string[] = [];
 
     if (targetData.config && typeof targetData.config === 'object') {
@@ -2873,22 +3021,7 @@ class Database {
       const incomingList = targetData[key];
       if (!Array.isArray(incomingList)) continue;
       if (upsertSet.has(key) && incomingList.length > 0) {
-        const existingList: any[] = Array.isArray((this.data as any)[key]) ? [...(this.data as any)[key]] : [];
-        const byId = new Map<string, number>();
-        existingList.forEach((item, idx) => {
-          if (item?.id) byId.set(String(item.id), idx);
-        });
-        for (const inc of incomingList) {
-          if (!inc || !inc.id) continue;
-          const idx = byId.get(String(inc.id));
-          if (idx !== undefined) {
-            existingList[idx] = { ...existingList[idx], ...inc };
-          } else {
-            byId.set(String(inc.id), existingList.length);
-            existingList.push(inc);
-          }
-        }
-        (this.data as any)[key] = existingList;
+        this.upsertCollectionRecords(key, incomingList);
         updatedKeys.push(key);
       } else if (incomingList.length > 0 || replacedSet.has(key)) {
         (this.data as any)[key] = incomingList;

@@ -1190,7 +1190,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         pulled.data.students.length +
         pulled.data.questions.length +
         pulled.data.schedules.length +
-        pulled.data.sessions.length;
+        pulled.data.sessions.length +
+        pulled.data.teachers.length +
+        pulled.data.proctors.length +
+        pulled.data.subjects.length +
+        pulled.data.classes.length +
+        pulled.data.rooms.length +
+        (pulled.data.config ? 1 : 0);
       if (totalPulled === 0) {
         setFirebaseActionError(
           'Belum ada data siswa/soal/jadwal di Firebase Firestore. Klik "Sinkronkan Semua Data ke Firestore" terlebih dahulu.'
@@ -1198,6 +1204,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return;
       }
       const restoreRes = await restoreDatabaseFromBackup({ data: pulled.data }, false);
+      if (pulled.data.config) {
+        window.dispatchEvent(new CustomEvent('cbt_config_updated', { detail: pulled.data.config }));
+      }
       await loadMasterData();
       await loadStudents();
       setFirebasePullNotice(
@@ -1292,8 +1301,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleDownloadBackup = () => {
-    window.location.href = getDatabaseBackupUrl();
+  const handleDownloadBackup = async () => {
+    try {
+      const backupPayload = await fetchFullDatabaseBackup();
+      const jsonString = JSON.stringify(backupPayload, null, 2);
+      const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      a.href = url;
+      a.download = `cbt_backup_smpn2situraja_${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      window.location.href = getDatabaseBackupUrl();
+    }
   };
 
   const handleFileRestoreSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1322,6 +1346,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setRestoreStatusMsg(null);
     try {
       const res = await restoreDatabaseFromBackup(restoreDataPayload);
+      const restoredConfig = restoreDataPayload?.data?.config || restoreDataPayload?.config;
+      if (restoredConfig) {
+        window.dispatchEvent(new CustomEvent('cbt_config_updated', { detail: restoredConfig }));
+      }
       setRestoreStatusMsg(res.message);
       await loadMasterData();
       await loadStudents();

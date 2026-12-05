@@ -2135,9 +2135,11 @@ export function registerApiRoutes(router: Router) {
     try {
       const config = dbInstance.getDbConnectionConfig();
       const health = dbInstance.getServerHealth();
+      const isServerless = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
       res.json({
         config,
         health,
+        isServerless,
         timestamp: new Date().toISOString(),
       });
     } catch (err: any) {
@@ -2165,9 +2167,18 @@ export function registerApiRoutes(router: Router) {
     }
   });
 
-  // Backup All Database Data (Download JSON file)
-  router.get('/api/db/backup', (_req: Request, res: Response) => {
+  // Backup All Database Data (Download JSON file or scoped/paginated JSON for cloud sync)
+  router.get('/api/db/backup', (req: Request, res: Response) => {
     try {
+      const scope = typeof req.query.scope === 'string' ? req.query.scope.trim() : '';
+      const offset = typeof req.query.offset === 'string' ? Number(req.query.offset) : 0;
+      const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 0;
+
+      if (scope) {
+        const scopedBackup = dbInstance.getBackupPayload({ scope, offset, limit });
+        return res.json(scopedBackup);
+      }
+
       const backup = dbInstance.getBackupPayload();
       const filename = `cbt_backup_smpn2situraja_${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.json`;
       res.setHeader('Content-Type', 'application/json');

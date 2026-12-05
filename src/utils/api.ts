@@ -20,6 +20,28 @@ import {
   notifyCloudMutation,
   updateCloudSyncEngine,
 } from './cloudSync.ts';
+import {
+  applySnapshotToCloudMirror,
+  buildCloudMirrorBackupPayload,
+  clearCloudMirrorCollection,
+  computeCloudMirrorItemAnalysis,
+  computeCloudMirrorScoreRecap,
+  deleteCloudMirrorRecord,
+  ensureCloudMirrorHydrated,
+  getCloudMirrorSnapshot,
+  queryCloudMirrorStudents,
+  setServerlessRuntimeFlag,
+  shouldUseCloudMirrorForReads,
+  upsertCloudMirrorRecord,
+  upsertCloudMirrorRecords,
+} from './cloudMirror.ts';
+import {
+  chunkArrayByBytes,
+  estimateJsonByteSize,
+  parseApiJson,
+  SAFE_VERCEL_CHUNK_BYTES,
+  tryParseJsonResponse,
+} from './httpSafe.ts';
 import { firebaseConfigMeta } from '../firebase.ts';
 import { DEFAULT_DINAS_LOGO, DEFAULT_SCHOOL_LOGO } from './defaultLogos.ts';
 
@@ -114,10 +136,7 @@ export async function fetchServerTime(sessionId?: string): Promise<ServerTimeSyn
   try {
     const url = sessionId ? `/api/time?sessionId=${encodeURIComponent(sessionId)}` : '/api/time';
     const res = await fetch(url);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    const data = await res.json();
+    const data = await parseApiJson<ServerTimeSyncResult>(res, 'Gagal sinkronisasi waktu server');
     return { ...data, isOfflineFallback: false };
   } catch {
     return {
@@ -195,14 +214,17 @@ export function subscribeRealtimeStream(
 }
 
 export async function fetchConfig(): Promise<SystemConfig> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    const mirrorCfg = getCloudMirrorSnapshot().config;
+    if (mirrorCfg) return mirrorCfg;
+  }
   try {
     const res = await fetch('/api/config');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) throw new Error('Non-JSON response');
-    return await res.json();
+    return await parseApiJson<SystemConfig>(res, 'Gagal memuat konfigurasi sistem');
   } catch {
-    return { ...FALLBACK_SYSTEM_CONFIG };
+    const mirrorCfg = getCloudMirrorSnapshot().config;
+    return mirrorCfg || { ...FALLBACK_SYSTEM_CONFIG };
   }
 }
 
@@ -212,18 +234,22 @@ export async function updateSystemConfig(config: Partial<SystemConfig>): Promise
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
   });
-  const data = await res.json();
-  if (res.ok) {
-    await commitCloudMutationOnline({
-      upserts: [{ collection: 'cbt_configs', record: { id: 'system', configType: 'system', payload: data } }],
-    });
-  }
+  const data = await parseApiJson<SystemConfig>(res, 'Gagal memperbarui konfigurasi sistem');
+  applySnapshotToCloudMirror({ config: data });
+  await commitCloudMutationOnline({
+    upserts: [{ collection: 'cbt_configs', record: { id: 'system', configType: 'system', payload: data } }],
+  });
   return data;
 }
 
 export async function fetchSchoolProfile(): Promise<SchoolProfile> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    const mirrorProfile = getCloudMirrorSnapshot().schoolProfile;
+    if (mirrorProfile) return mirrorProfile;
+  }
   const res = await fetch('/api/school-profile');
-  return res.json();
+  return parseApiJson<SchoolProfile>(res, 'Gagal memuat profil sekolah');
 }
 
 export async function updateSchoolProfile(profile: Partial<SchoolProfile>): Promise<SchoolProfile> {
@@ -232,13 +258,12 @@ export async function updateSchoolProfile(profile: Partial<SchoolProfile>): Prom
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(profile),
   });
-  const data = await res.json();
-  if (res.ok) {
-    await commitCloudMutationOnline({
-      upserts: [{ collection: 'cbt_configs', record: { id: 'schoolProfile', configType: 'schoolProfile', payload: data } }],
-      scopes: ['staff_access'],
-    });
-  }
+  const data = await parseApiJson<SchoolProfile>(res, 'Gagal memperbarui profil sekolah');
+  applySnapshotToCloudMirror({ schoolProfile: data });
+  await commitCloudMutationOnline({
+    upserts: [{ collection: 'cbt_configs', record: { id: 'schoolProfile', configType: 'schoolProfile', payload: data } }],
+    scopes: ['staff_access'],
+  });
   return data;
 }
 
@@ -256,11 +281,60 @@ export async function loginUser(role: string, username: string, password?: strin
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ role, username, password }),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Login gagal');
+  if (res.ok) {
+    return parseApiJson<LoginResponse>(res, 'Login gagal');
   }
-  return res.json();
+
+  // Fallback check against persistent Cloud Mirror on serverless hosts when local browser holds synced DB
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    const cleanUser = String(username ?? '').trim();
+    const cleanPass = String(password ?? '').trim();
+    const mirror = getCloudMirrorSnapshot();
+
+    if (role === 'siswa') {
+      const matched = mirror.students.find(
+        s =>
+          (s.nisn === cleanUser || s.noPeserta.toLowerCase() === cleanUser.toLowerCase()) &&
+          (s.password || '123') === cleanPass
+      );
+      if (matched) {
+        const { password: _omitted, ...safeStudent } = matched as any;
+        return { success: true, role: 'siswa', allowedRoles: ['siswa'], user: safeStudent };
+      }
+    } else if (role === 'guru') {
+      const matched = mirror.teachers.find(
+        t =>
+          t.nip === cleanUser ||
+          (t.email && t.email.toLowerCase() === cleanUser.toLowerCase()) ||
+          t.name.toLowerCase() === cleanUser.toLowerCase()
+      );
+      if (matched && matched.status !== 'Nonaktif' && (matched.password || 'guru123') === cleanPass) {
+        const { password: _omitted, ...safeTeacher } = matched as any;
+        const isPanitia = Boolean(matched.isPanitia);
+        return {
+          success: true,
+          role: 'guru',
+          allowedRoles: isPanitia ? ['guru', 'panitia', 'pengawas'] : ['guru'],
+          user: { ...safeTeacher, isPanitia },
+        };
+      }
+    } else if (role === 'pengawas') {
+      const matched = mirror.proctors.find(
+        p =>
+          p.code.toLowerCase() === cleanUser.toLowerCase() ||
+          (p.nip && p.nip === cleanUser) ||
+          (p.email && p.email.toLowerCase() === cleanUser.toLowerCase()) ||
+          p.name.toLowerCase() === cleanUser.toLowerCase()
+      );
+      if (matched && (matched.password || 'pengawas123') === cleanPass) {
+        const { password: _omitted, ...safeProctor } = matched as any;
+        return { success: true, role: 'pengawas', allowedRoles: ['pengawas'], user: safeProctor };
+      }
+    }
+  }
+
+  return parseApiJson<LoginResponse>(res, 'Login gagal');
 }
 
 export async function loginStaffWithGoogle(
@@ -272,14 +346,14 @@ export async function loginStaffWithGoogle(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ role, idToken }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || 'Login Google staf gagal diverifikasi');
-  }
-  return data;
+  return parseApiJson<LoginResponse>(res, 'Login Google staf gagal diverifikasi');
 }
 
 export async function fetchStudents(page = 1, limit = 50, search = '', classFilter = '', shiftFilter = '') {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return queryCloudMirrorStudents(page, limit, search, classFilter, shiftFilter);
+  }
   const params = new URLSearchParams({
     page: String(page),
     limit: String(limit),
@@ -288,22 +362,42 @@ export async function fetchStudents(page = 1, limit = 50, search = '', classFilt
     shiftFilter,
   });
   const res = await fetch(`/api/students?${params.toString()}`);
-  return res.json();
+  return parseApiJson(res, 'Gagal memuat data siswa');
 }
 
 export async function importStudentsBulk(students: Partial<Student>[]) {
-  const res = await fetch('/api/students/import', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ students }),
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Import gagal');
+  const chunks = chunkArrayByBytes(students, SAFE_VERCEL_CHUNK_BYTES, 300);
+  let totalInserted = 0;
+  let lastResult: any = { success: true, inserted: 0, totalNow: 0, message: 'Import selesai.' };
+  const importedRecords: Student[] = [];
+
+  for (const chunk of chunks) {
+    const res = await fetch('/api/students/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ students: chunk }),
+    });
+    const part = await parseApiJson<any>(res, 'Import gagal');
+    totalInserted += Number(part?.inserted) || 0;
+    if (Array.isArray(part?.insertedStudents)) {
+      importedRecords.push(...part.insertedStudents);
+    }
+    lastResult = { ...part, inserted: totalInserted };
   }
-  const data = await res.json();
-  await commitCloudMutationOnline({ scopes: ['students'] });
-  return data;
+
+  if (importedRecords.length > 0) {
+    upsertCloudMirrorRecords('students', importedRecords);
+    await commitCloudMutationOnline({
+      upserts: importedRecords.map(record => ({ collection: 'students' as const, record })),
+    });
+  } else {
+    await commitCloudMutationOnline({ scopes: ['students'] });
+  }
+  return {
+    ...lastResult,
+    inserted: totalInserted,
+    message: `Berhasil mengimpor ${totalInserted} data siswa baru.`,
+  };
 }
 
 export async function createStudent(student: Partial<Student>) {
@@ -312,8 +406,9 @@ export async function createStudent(student: Partial<Student>) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(student),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<any>(res, 'Gagal menambahkan siswa');
+  if (data?.id) {
+    upsertCloudMirrorRecord('students', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'students', record: data }] });
   }
   return data;
@@ -325,12 +420,18 @@ export async function updateStudent(id: string, student: Partial<Student>): Prom
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(student),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memperbarui data siswa');
+  let data: Student;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().students.find(s => s.id === id);
+    if (!existing) {
+      throw new Error('Data siswa tidak ditemukan');
+    }
+    data = { ...existing, ...student, id };
+  } else {
+    data = await parseApiJson<Student>(res, 'Gagal memperbarui data siswa');
   }
-  const data = await res.json();
   if (data?.id) {
+    upsertCloudMirrorRecord('students', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'students', record: data }] });
   }
   return data;
@@ -346,11 +447,10 @@ export async function bulkUpdateStudentPassword(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, password, studentIds }),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memperbarui password siswa');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<{ success: boolean; count: number; message: string }>(
+    res,
+    'Gagal memperbarui password siswa'
+  );
   await commitCloudMutationOnline({ scopes: ['students'] });
   return data;
 }
@@ -366,25 +466,45 @@ export async function uploadStudentPhotosBulk(
   updatedStudents: Student[];
   message: string;
 }> {
-  const res = await fetch('/api/students/bulk-photos', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Gagal mengunggah foto peserta');
+  const chunks = chunkArrayByBytes(items, SAFE_VERCEL_CHUNK_BYTES, 40);
+  let matchedCount = 0;
+  let matchedByNisn = 0;
+  let matchedByNoPeserta = 0;
+  const unmatched: string[] = [];
+  const updatedStudents: Student[] = [];
+
+  for (const chunk of chunks) {
+    const res = await fetch('/api/students/bulk-photos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: chunk }),
+    });
+    const part = await parseApiJson<any>(res, 'Gagal mengunggah foto peserta');
+    matchedCount += Number(part?.matchedCount) || 0;
+    matchedByNisn += Number(part?.matchedByNisn) || 0;
+    matchedByNoPeserta += Number(part?.matchedByNoPeserta) || 0;
+    if (Array.isArray(part?.unmatched)) unmatched.push(...part.unmatched);
+    if (Array.isArray(part?.updatedStudents)) updatedStudents.push(...part.updatedStudents);
   }
-  const data = await res.json();
-  if (Array.isArray(data?.updatedStudents) && data.updatedStudents.length > 0) {
+
+  if (updatedStudents.length > 0) {
+    upsertCloudMirrorRecords('students', updatedStudents);
     await commitCloudMutationOnline({
-      upserts: data.updatedStudents.map((record: Student) => ({
+      upserts: updatedStudents.map((record: Student) => ({
         collection: 'students' as const,
         record,
       })),
     });
   }
-  return data;
+  return {
+    success: true,
+    matchedCount,
+    matchedByNisn,
+    matchedByNoPeserta,
+    unmatched,
+    updatedStudents,
+    message: `Berhasil memperbarui foto untuk ${matchedCount} peserta ujian.`,
+  };
 }
 
 export async function bulkUpdateTeacherPassword(password: string): Promise<{ success: boolean; count: number; message: string }> {
@@ -393,11 +513,10 @@ export async function bulkUpdateTeacherPassword(password: string): Promise<{ suc
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password }),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memperbarui password guru');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<{ success: boolean; count: number; message: string }>(
+    res,
+    'Gagal memperbarui password guru'
+  );
   await commitCloudMutationOnline({ scopes: ['teachers'] });
   return data;
 }
@@ -408,42 +527,48 @@ export async function bulkUpdateProctorPassword(password: string): Promise<{ suc
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password }),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memperbarui password pengawas');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<{ success: boolean; count: number; message: string }>(
+    res,
+    'Gagal memperbarui password pengawas'
+  );
   await commitCloudMutationOnline({ scopes: ['proctors'] });
   return data;
 }
 
 export async function deleteStudent(id: string) {
   const res = await fetch(`/api/students/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<any>(res, 'Gagal menghapus siswa');
+  deleteCloudMirrorRecord('students', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({ deletes: [{ collection: 'students', id }] });
   }
   return data;
 }
 
 export async function deleteAllStudents(): Promise<{ success: boolean; count: number; deletedIds?: string[]; message: string }> {
+  const mirrorIds = getCloudMirrorSnapshot().students.map(s => s.id).filter(Boolean);
   const res = await fetch('/api/students/all', { method: 'DELETE' });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal menghapus seluruh data siswa');
-  }
-  const data = await res.json();
-  if (Array.isArray(data?.deletedIds) && data.deletedIds.length > 0) {
+  const data = await parseApiJson<{ success: boolean; count: number; deletedIds?: string[]; message: string }>(
+    res,
+    'Gagal menghapus seluruh data siswa'
+  );
+  clearCloudMirrorCollection('students');
+  const allDeletedIds = Array.from(new Set([...(data?.deletedIds || []), ...mirrorIds]));
+  if (allDeletedIds.length > 0) {
     await commitCloudMutationOnline({
-      deletes: data.deletedIds.map((id: string) => ({ collection: 'students' as const, id })),
+      deletes: allDeletedIds.map((id: string) => ({ collection: 'students' as const, id })),
     });
   }
   return data;
 }
 
 export async function fetchSubjects(): Promise<Subject[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return getCloudMirrorSnapshot().subjects;
+  }
   const res = await fetch('/api/subjects');
-  return res.json();
+  return parseApiJson<Subject[]>(res, 'Gagal memuat mata pelajaran');
 }
 
 export async function createSubject(sub: Partial<Subject>): Promise<Subject> {
@@ -452,8 +577,9 @@ export async function createSubject(sub: Partial<Subject>): Promise<Subject> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(sub),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<Subject>(res, 'Gagal menambahkan mata pelajaran');
+  if (data?.id) {
+    upsertCloudMirrorRecord('subjects', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'subjects', record: data }] });
   }
   return data;
@@ -465,12 +591,16 @@ export async function updateSubject(id: string, sub: Partial<Subject>): Promise<
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(sub),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memperbarui mata pelajaran');
+  let data: Subject;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().subjects.find(s => s.id === id);
+    if (!existing) throw new Error('Mata pelajaran tidak ditemukan');
+    data = { ...existing, ...sub, id };
+  } else {
+    data = await parseApiJson<Subject>(res, 'Gagal memperbarui mata pelajaran');
   }
-  const data = await res.json();
   if (data?.id) {
+    upsertCloudMirrorRecord('subjects', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'subjects', record: data }] });
   }
   return data;
@@ -478,16 +608,21 @@ export async function updateSubject(id: string, sub: Partial<Subject>): Promise<
 
 export async function deleteSubject(id: string): Promise<{ success: boolean }> {
   const res = await fetch(`/api/subjects/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<{ success: boolean }>(res, 'Gagal menghapus mata pelajaran');
+  deleteCloudMirrorRecord('subjects', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({ deletes: [{ collection: 'subjects', id }] });
   }
   return data;
 }
 
 export async function fetchTeachers(): Promise<Teacher[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return getCloudMirrorSnapshot().teachers;
+  }
   const res = await fetch('/api/teachers');
-  return res.json();
+  return parseApiJson<Teacher[]>(res, 'Gagal memuat data guru');
 }
 
 export async function createTeacher(tch: Partial<Teacher>): Promise<Teacher> {
@@ -496,8 +631,9 @@ export async function createTeacher(tch: Partial<Teacher>): Promise<Teacher> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(tch),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<Teacher>(res, 'Gagal menambahkan data guru');
+  if (data?.id) {
+    upsertCloudMirrorRecord('teachers', data);
     await commitCloudMutationOnline({
       upserts: [{ collection: 'teachers', record: data }],
       scopes: ['staff_access'],
@@ -512,8 +648,16 @@ export async function updateTeacher(id: string, tch: Partial<Teacher>): Promise<
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(tch),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  let data: Teacher;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().teachers.find(t => t.id === id);
+    if (!existing) throw new Error('Guru tidak ditemukan');
+    data = { ...existing, ...tch, id };
+  } else {
+    data = await parseApiJson<Teacher>(res, 'Gagal memperbarui data guru');
+  }
+  if (data?.id) {
+    upsertCloudMirrorRecord('teachers', data);
     await commitCloudMutationOnline({
       upserts: [{ collection: 'teachers', record: data }],
       scopes: ['staff_access'],
@@ -524,8 +668,9 @@ export async function updateTeacher(id: string, tch: Partial<Teacher>): Promise<
 
 export async function deleteTeacher(id: string): Promise<{ success: boolean }> {
   const res = await fetch(`/api/teachers/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<{ success: boolean }>(res, 'Gagal menghapus guru');
+  deleteCloudMirrorRecord('teachers', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({
       deletes: [{ collection: 'teachers', id }],
       scopes: ['staff_access'],
@@ -540,23 +685,46 @@ export async function importTeachersBulk(teachers: Partial<Teacher>[]): Promise<
   skipped: number;
   totalNow: number;
 }> {
-  const res = await fetch('/api/teachers/import', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ teachers }),
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Import data guru gagal');
+  const chunks = chunkArrayByBytes(teachers, SAFE_VERCEL_CHUNK_BYTES, 250);
+  let inserted = 0;
+  let skipped = 0;
+  let totalNow = 0;
+  const importedRecords: Teacher[] = [];
+
+  for (const chunk of chunks) {
+    const res = await fetch('/api/teachers/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ teachers: chunk }),
+    });
+    const part = await parseApiJson<any>(res, 'Import data guru gagal');
+    inserted += Number(part?.inserted) || 0;
+    skipped += Number(part?.skipped) || 0;
+    totalNow = Number(part?.totalNow) || totalNow;
+    if (Array.isArray(part?.insertedTeachers)) {
+      importedRecords.push(...part.insertedTeachers);
+    }
   }
-  const data = await res.json();
-  await commitCloudMutationOnline({ scopes: ['teachers', 'staff_access'] });
-  return data;
+
+  if (importedRecords.length > 0) {
+    upsertCloudMirrorRecords('teachers', importedRecords);
+    await commitCloudMutationOnline({
+      upserts: importedRecords.map(record => ({ collection: 'teachers' as const, record })),
+      scopes: ['staff_access'],
+    });
+  } else {
+    await commitCloudMutationOnline({ scopes: ['teachers', 'staff_access'] });
+  }
+  return { success: true, inserted, skipped, totalNow };
 }
 
 export async function fetchProctors(): Promise<Proctor[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return getCloudMirrorSnapshot().proctors;
+  }
   const res = await fetch('/api/proctors');
-  return res.json();
+  return parseApiJson<Proctor[]>(res, 'Gagal memuat data pengawas');
 }
 
 export async function createProctor(prc: Partial<Proctor>): Promise<Proctor> {
@@ -565,8 +733,9 @@ export async function createProctor(prc: Partial<Proctor>): Promise<Proctor> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(prc),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<Proctor>(res, 'Gagal menambahkan pengawas');
+  if (data?.id) {
+    upsertCloudMirrorRecord('proctors', data);
     await commitCloudMutationOnline({
       upserts: [{ collection: 'proctors', record: data }],
       scopes: ['staff_access'],
@@ -581,8 +750,16 @@ export async function updateProctor(id: string, prc: Partial<Proctor>): Promise<
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(prc),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  let data: Proctor;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().proctors.find(p => p.id === id);
+    if (!existing) throw new Error('Pengawas tidak ditemukan');
+    data = { ...existing, ...prc, id };
+  } else {
+    data = await parseApiJson<Proctor>(res, 'Gagal memperbarui pengawas');
+  }
+  if (data?.id) {
+    upsertCloudMirrorRecord('proctors', data);
     await commitCloudMutationOnline({
       upserts: [{ collection: 'proctors', record: data }],
       scopes: ['staff_access'],
@@ -593,8 +770,9 @@ export async function updateProctor(id: string, prc: Partial<Proctor>): Promise<
 
 export async function deleteProctor(id: string): Promise<{ success: boolean }> {
   const res = await fetch(`/api/proctors/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<{ success: boolean }>(res, 'Gagal menghapus pengawas');
+  deleteCloudMirrorRecord('proctors', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({
       deletes: [{ collection: 'proctors', id }],
       scopes: ['staff_access'],
@@ -604,8 +782,12 @@ export async function deleteProctor(id: string): Promise<{ success: boolean }> {
 }
 
 export async function fetchRooms(): Promise<ExamRoom[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return getCloudMirrorSnapshot().rooms;
+  }
   const res = await fetch('/api/rooms');
-  return res.json();
+  return parseApiJson<ExamRoom[]>(res, 'Gagal memuat ruangan');
 }
 
 export async function createRoom(room: Partial<ExamRoom>): Promise<ExamRoom> {
@@ -614,8 +796,9 @@ export async function createRoom(room: Partial<ExamRoom>): Promise<ExamRoom> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(room),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<ExamRoom>(res, 'Gagal menambahkan ruangan');
+  if (data?.id) {
+    upsertCloudMirrorRecord('rooms', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'rooms', record: data }] });
   }
   return data;
@@ -627,8 +810,16 @@ export async function updateRoom(id: string, room: Partial<ExamRoom>): Promise<E
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(room),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  let data: ExamRoom;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().rooms.find(r => r.id === id);
+    if (!existing) throw new Error('Ruangan tidak ditemukan');
+    data = { ...existing, ...room, id };
+  } else {
+    data = await parseApiJson<ExamRoom>(res, 'Gagal memperbarui ruangan');
+  }
+  if (data?.id) {
+    upsertCloudMirrorRecord('rooms', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'rooms', record: data }] });
   }
   return data;
@@ -636,16 +827,21 @@ export async function updateRoom(id: string, room: Partial<ExamRoom>): Promise<E
 
 export async function deleteRoom(id: string): Promise<{ success: boolean }> {
   const res = await fetch(`/api/rooms/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<{ success: boolean }>(res, 'Gagal menghapus ruangan');
+  deleteCloudMirrorRecord('rooms', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({ deletes: [{ collection: 'rooms', id }] });
   }
   return data;
 }
 
 export async function fetchClasses(): Promise<ClassRoomGroup[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return getCloudMirrorSnapshot().classes;
+  }
   const res = await fetch('/api/classes');
-  return res.json();
+  return parseApiJson<ClassRoomGroup[]>(res, 'Gagal memuat data kelas');
 }
 
 export async function createClass(cls: Partial<ClassRoomGroup>): Promise<ClassRoomGroup> {
@@ -654,8 +850,9 @@ export async function createClass(cls: Partial<ClassRoomGroup>): Promise<ClassRo
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cls),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<ClassRoomGroup>(res, 'Gagal menambahkan kelas');
+  if (data?.id) {
+    upsertCloudMirrorRecord('classes', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'classes', record: data }] });
   }
   return data;
@@ -667,12 +864,16 @@ export async function updateClass(id: string, cls: Partial<ClassRoomGroup>): Pro
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cls),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memperbarui data kelas');
+  let data: ClassRoomGroup;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().classes.find(c => c.id === id);
+    if (!existing) throw new Error('Data kelas tidak ditemukan');
+    data = { ...existing, ...cls, id };
+  } else {
+    data = await parseApiJson<ClassRoomGroup>(res, 'Gagal memperbarui data kelas');
   }
-  const data = await res.json();
   if (data?.id) {
+    upsertCloudMirrorRecord('classes', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'classes', record: data }] });
   }
   return data;
@@ -680,17 +881,23 @@ export async function updateClass(id: string, cls: Partial<ClassRoomGroup>): Pro
 
 export async function deleteClass(id: string): Promise<{ success: boolean }> {
   const res = await fetch(`/api/classes/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<{ success: boolean }>(res, 'Gagal menghapus data kelas');
+  deleteCloudMirrorRecord('classes', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({ deletes: [{ collection: 'classes', id }] });
   }
   return data;
 }
 
 export async function fetchQuestions(subjectId?: string): Promise<Question[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    const list = getCloudMirrorSnapshot().questions;
+    return subjectId ? list.filter(q => q.subjectId === subjectId) : list;
+  }
   const url = subjectId ? `/api/questions?subjectId=${subjectId}` : '/api/questions';
   const res = await fetch(url);
-  return res.json();
+  return parseApiJson<Question[]>(res, 'Gagal memuat bank soal');
 }
 
 export async function createQuestion(q: Partial<Question>): Promise<Question> {
@@ -699,8 +906,9 @@ export async function createQuestion(q: Partial<Question>): Promise<Question> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(q),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<Question>(res, 'Gagal menambahkan soal');
+  if (data?.id) {
+    upsertCloudMirrorRecord('questions', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'questions', record: data }] });
   }
   return data;
@@ -712,8 +920,16 @@ export async function updateQuestion(id: string, q: Partial<Question>): Promise<
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(q),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  let data: Question;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().questions.find(item => item.id === id);
+    if (!existing) throw new Error('Soal tidak ditemukan');
+    data = { ...existing, ...q, id };
+  } else {
+    data = await parseApiJson<Question>(res, 'Gagal memperbarui soal');
+  }
+  if (data?.id) {
+    upsertCloudMirrorRecord('questions', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'questions', record: data }] });
   }
   return data;
@@ -721,23 +937,28 @@ export async function updateQuestion(id: string, q: Partial<Question>): Promise<
 
 export async function deleteQuestion(id: string) {
   const res = await fetch(`/api/questions/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<any>(res, 'Gagal menghapus soal');
+  deleteCloudMirrorRecord('questions', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({ deletes: [{ collection: 'questions', id }] });
   }
   return data;
 }
 
 export async function deleteAllQuestionsInSubject(subjectId: string): Promise<{ success: boolean; count: number; deletedIds?: string[]; message: string }> {
+  const mirrorIds = getCloudMirrorSnapshot().questions.filter(q => q.subjectId === subjectId).map(q => q.id);
   const res = await fetch(`/api/questions/by-subject/${subjectId}`, { method: 'DELETE' });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal menghapus soal mata pelajaran');
+  const data = await parseApiJson<{ success: boolean; count: number; deletedIds?: string[]; message: string }>(
+    res,
+    'Gagal menghapus soal mata pelajaran'
+  );
+  for (const id of mirrorIds) {
+    deleteCloudMirrorRecord('questions', id);
   }
-  const data = await res.json();
-  if (Array.isArray(data?.deletedIds) && data.deletedIds.length > 0) {
+  const allDeleted = Array.from(new Set([...(data?.deletedIds || []), ...mirrorIds]));
+  if (allDeleted.length > 0) {
     await commitCloudMutationOnline({
-      deletes: data.deletedIds.map((id: string) => ({ collection: 'questions' as const, id })),
+      deletes: allDeleted.map((id: string) => ({ collection: 'questions' as const, id })),
     });
   }
   return data;
@@ -758,11 +979,7 @@ export async function parseDocumentQuestions(payload: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memproses dokumen naskah soal');
-  }
-  return res.json();
+  return parseApiJson(res, 'Gagal memproses dokumen naskah soal');
 }
 
 export async function createQuestionPackage(payload: {
@@ -792,18 +1009,23 @@ export async function createQuestionPackage(payload: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal membuat paket soal');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<{
+    success: boolean;
+    count: number;
+    message: string;
+    questions: Question[];
+    schedule?: ExamSchedule;
+  }>(res, 'Gagal membuat paket soal');
+
   const upserts: { collection: 'questions' | 'schedules'; record: any }[] = [];
   if (Array.isArray(data?.questions)) {
+    upsertCloudMirrorRecords('questions', data.questions);
     for (const q of data.questions) {
       upserts.push({ collection: 'questions', record: q });
     }
   }
   if (data?.schedule) {
+    upsertCloudMirrorRecord('schedules', data.schedule);
     upserts.push({ collection: 'schedules', record: data.schedule });
   }
   if (upserts.length > 0) {
@@ -813,8 +1035,12 @@ export async function createQuestionPackage(payload: {
 }
 
 export async function fetchSchedules(): Promise<ExamSchedule[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return getCloudMirrorSnapshot().schedules;
+  }
   const res = await fetch('/api/schedules');
-  return res.json();
+  return parseApiJson<ExamSchedule[]>(res, 'Gagal memuat jadwal ujian');
 }
 
 export async function createSchedule(sch: Partial<ExamSchedule>): Promise<ExamSchedule> {
@@ -823,8 +1049,9 @@ export async function createSchedule(sch: Partial<ExamSchedule>): Promise<ExamSc
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(sch),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  const data = await parseApiJson<ExamSchedule>(res, 'Gagal membuat jadwal ujian');
+  if (data?.id) {
+    upsertCloudMirrorRecord('schedules', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'schedules', record: data }] });
   }
   return data;
@@ -836,8 +1063,16 @@ export async function updateSchedule(id: string, sch: Partial<ExamSchedule>): Pr
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(sch),
   });
-  const data = await res.json();
-  if (res.ok && data?.id) {
+  let data: ExamSchedule;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().schedules.find(s => s.id === id);
+    if (!existing) throw new Error('Jadwal ujian tidak ditemukan');
+    data = { ...existing, ...sch, id };
+  } else {
+    data = await parseApiJson<ExamSchedule>(res, 'Gagal memperbarui jadwal ujian');
+  }
+  if (data?.id) {
+    upsertCloudMirrorRecord('schedules', data);
     await commitCloudMutationOnline({ upserts: [{ collection: 'schedules', record: data }] });
   }
   return data;
@@ -845,8 +1080,9 @@ export async function updateSchedule(id: string, sch: Partial<ExamSchedule>): Pr
 
 export async function deleteSchedule(id: string) {
   const res = await fetch(`/api/schedules/${id}`, { method: 'DELETE' });
-  const data = await res.json();
-  if (res.ok && data?.success) {
+  const data = await parseApiJson<any>(res, 'Gagal menghapus jadwal ujian');
+  deleteCloudMirrorRecord('schedules', id);
+  if (data?.success || shouldUseCloudMirrorForReads()) {
     await commitCloudMutationOnline({ deletes: [{ collection: 'schedules', id }] });
   }
   return data;
@@ -858,12 +1094,9 @@ export async function startExamSession(studentId: string, scheduleId: string, to
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ studentId, scheduleId, token }),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memulai ujian');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<any>(res, 'Gagal memulai ujian');
   if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     notifyCloudMutation({ upserts: [{ collection: 'sessions', record: data.session }], immediate: true });
   }
   return data;
@@ -876,10 +1109,7 @@ export async function sendExamHeartbeat(sessionId: string) {
     keepalive: true,
     body: JSON.stringify({ sessionId }),
   });
-  if (!res.ok) {
-    throw new Error('Gagal mengirim heartbeat sesi');
-  }
-  return res.json();
+  return parseApiJson(res, 'Gagal mengirim heartbeat sesi');
 }
 
 export async function saveExamAnswer(sessionId: string, questionId: string, answer: any, isDoubtful = false) {
@@ -888,12 +1118,9 @@ export async function saveExamAnswer(sessionId: string, questionId: string, answ
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, questionId, answer, isDoubtful }),
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Gagal menyimpan jawaban');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<any>(res, 'Gagal menyimpan jawaban');
   if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     notifyCloudMutation({ upserts: [{ collection: 'sessions', record: data.session }] });
   }
   return data;
@@ -920,11 +1147,9 @@ export async function syncExamSessionData(
       violations: payload.violations,
     }),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || 'Gagal sinkronisasi data ujian ke database');
-  }
+  const data = await parseApiJson<any>(res, 'Gagal sinkronisasi data ujian ke database');
   if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     notifyCloudMutation({ upserts: [{ collection: 'sessions', record: data.session }], immediate: true });
   }
   return data;
@@ -950,12 +1175,9 @@ export async function reportExamViolation(
       snapshotUrl,
     }),
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Gagal merekam pelanggaran');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<any>(res, 'Gagal merekam pelanggaran');
   if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     notifyCloudMutation({ upserts: [{ collection: 'sessions', record: data.session }], immediate: true });
   }
   return data;
@@ -981,12 +1203,9 @@ export async function finishExamSession(
       offlineQueued: payload?.offlineQueued,
     }),
   });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Gagal mengirim ujian');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<any>(res, 'Gagal mengirim ujian');
   if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     notifyCloudMutation({ upserts: [{ collection: 'sessions', record: data.session }], immediate: true });
   }
   return data;
@@ -1019,20 +1238,34 @@ export interface StudentScoreRecapResponse {
 }
 
 export async function fetchStudentScoreRecap(studentId: string): Promise<StudentScoreRecapResponse> {
-  const res = await fetch(`/api/student/score-recap?studentId=${encodeURIComponent(studentId)}`);
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || 'Gagal memuat rekap nilai siswa');
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return computeCloudMirrorScoreRecap(studentId);
   }
-  return res.json();
+  const res = await fetch(`/api/student/score-recap?studentId=${encodeURIComponent(studentId)}`);
+  if (!res.ok && res.status === 404 && getCloudMirrorSnapshot().students.some(s => s.id === studentId)) {
+    return computeCloudMirrorScoreRecap(studentId);
+  }
+  return parseApiJson<StudentScoreRecapResponse>(res, 'Gagal memuat rekap nilai siswa');
 }
 
 export async function fetchProctorSessions(scheduleId?: string, roomName?: string): Promise<StudentExamSession[]> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    let list = getCloudMirrorSnapshot().sessions;
+    if (scheduleId && scheduleId !== 'ALL') {
+      list = list.filter(s => s.scheduleId === scheduleId);
+    }
+    if (roomName && roomName !== 'Semua Ruangan' && roomName !== 'ALL') {
+      list = list.filter(s => s.roomName === roomName);
+    }
+    return list;
+  }
   const params = new URLSearchParams();
   if (scheduleId) params.append('scheduleId', scheduleId);
   if (roomName) params.append('roomName', roomName);
   const res = await fetch(`/api/proctor/sessions?${params.toString()}`);
-  return res.json();
+  return parseApiJson<StudentExamSession[]>(res, 'Gagal memuat sesi ujian peserta');
 }
 
 export async function resetStudentSession(sessionId: string, proctorName: string, reason: string) {
@@ -1041,8 +1274,28 @@ export async function resetStudentSession(sessionId: string, proctorName: string
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, proctorName, reason }),
   });
-  const data = await res.json();
-  if (res.ok && data?.session) {
+  let data: any;
+  if (!res.ok && res.status === 400 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().sessions.find(s => s.id === sessionId);
+    if (existing) {
+      const unlocked: StudentExamSession = {
+        ...existing,
+        status: 'IN_PROGRESS',
+        unlockLog: [
+          ...(existing.unlockLog || []),
+          { unlockedAt: Date.now(), unlockedBy: proctorName, reason },
+        ],
+      };
+      data = { success: true, session: unlocked };
+    } else {
+      data = await parseApiJson(res, 'Gagal membuka kunci siswa');
+    }
+  } else {
+    data = await parseApiJson(res, 'Gagal membuka kunci siswa');
+  }
+
+  if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     await commitCloudMutationOnline({
       sessionPatches: [
         {
@@ -1069,11 +1322,12 @@ export async function activateScheduleByProctor(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ scheduleId, refreshToken }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || 'Gagal mengaktifkan jadwal ujian');
-  }
+  const data = await parseApiJson<{ success: boolean; schedule: ExamSchedule }>(
+    res,
+    'Gagal mengaktifkan jadwal ujian'
+  );
   if (data?.schedule) {
+    upsertCloudMirrorRecord('schedules', data.schedule);
     await commitCloudMutationOnline({
       upserts: [{ collection: 'schedules', record: data.schedule }],
     });
@@ -1094,11 +1348,12 @@ export async function forceFinishExamSession(
     },
     body: JSON.stringify({ sessionId, adminName, reason }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || 'Gagal menyelesaikan paksa sesi ujian');
-  }
+  const data = await parseApiJson<{ success: boolean; session: StudentExamSession }>(
+    res,
+    'Gagal menyelesaikan paksa sesi ujian'
+  );
   if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     await commitCloudMutationOnline({
       upserts: [{ collection: 'sessions', record: data.session }],
     });
@@ -1128,10 +1383,27 @@ export async function resetExamAttemptFromScratch(
     },
     body: JSON.stringify({ sessionId, adminName, reason }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || 'Gagal mereset pengerjaan ujian dari awal');
+  let data: any;
+  if (!res.ok && res.status === 404 && shouldUseCloudMirrorForReads()) {
+    const existing = getCloudMirrorSnapshot().sessions.find(s => s.id === sessionId);
+    if (!existing) {
+      data = await parseApiJson<any>(res, 'Gagal mereset pengerjaan ujian dari awal');
+    } else {
+      data = {
+        success: true,
+        sessionId,
+        studentId: existing.studentId,
+        scheduleId: existing.scheduleId,
+        studentName: existing.studentName || 'Peserta Ujian',
+        roomName: existing.roomName || '-',
+        resetAt: Date.now(),
+        reason: reason || 'Reset oleh Administrator CBT',
+      };
+    }
+  } else {
+    data = await parseApiJson<any>(res, 'Gagal mereset pengerjaan ujian dari awal');
   }
+  deleteCloudMirrorRecord('sessions', sessionId);
   await commitCloudMutationOnline({
     deletes: [{ collection: 'sessions', id: sessionId }],
   });
@@ -1156,8 +1428,9 @@ export async function sendBroadcastMessage(
       message,
     }),
   });
-  const data = await res.json();
-  if (res.ok && data?.broadcast?.id) {
+  const data = await parseApiJson<any>(res, 'Gagal mengirim pesan pengumuman');
+  if (data?.broadcast?.id) {
+    upsertCloudMirrorRecord('broadcasts', data.broadcast);
     await commitCloudMutationOnline({
       upserts: [{ collection: 'broadcasts', record: data.broadcast as BroadcastMessage }],
     });
@@ -1166,9 +1439,21 @@ export async function sendBroadcastMessage(
 }
 
 export async function fetchBroadcastMessages(roomName?: string): Promise<Array<BroadcastMessage & { sender?: string; timestamp?: number }>> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    let list = getCloudMirrorSnapshot().broadcasts;
+    if (roomName && roomName !== 'Semua Ruangan') {
+      list = list.filter(b => b.roomName === roomName || b.roomName === 'Semua Ruangan');
+    }
+    return list.map(b => ({
+      ...b,
+      sender: b.senderName || 'Pengawas Ruangan',
+      timestamp: b.sentAt,
+    }));
+  }
   const url = roomName ? `/api/proctor/broadcasts?roomName=${encodeURIComponent(roomName)}` : '/api/proctor/broadcasts';
   const res = await fetch(url);
-  return res.json();
+  return parseApiJson(res, 'Gagal memuat pesan pengumuman');
 }
 
 export async function analyzeAIProctorSnapshot(sessionId: string, imageBase64: string) {
@@ -1177,15 +1462,16 @@ export async function analyzeAIProctorSnapshot(sessionId: string, imageBase64: s
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, imageBase64 }),
   });
-  return res.json();
+  return parseApiJson(res, 'Gagal menganalisis snapshot proctoring AI');
 }
 
 export async function fetchItemAnalysis(scheduleId: string): Promise<ItemAnalysisData[]> {
-  const res = await fetch(`/api/analysis/items?scheduleId=${encodeURIComponent(scheduleId)}`);
-  if (!res.ok) {
-    throw new Error('Gagal memuat analisis butir soal');
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return computeCloudMirrorItemAnalysis(scheduleId);
   }
-  return res.json();
+  const res = await fetch(`/api/analysis/items?scheduleId=${encodeURIComponent(scheduleId)}`);
+  return parseApiJson<ItemAnalysisData[]>(res, 'Gagal memuat analisis butir soal');
 }
 
 export async function saveEssayGrade(
@@ -1200,12 +1486,9 @@ export async function saveEssayGrade(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, questionId, score, feedback, teacherName }),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal menyimpan nilai esai');
-  }
-  const data = await res.json();
+  const data = await parseApiJson<any>(res, 'Gagal menyimpan nilai esai');
   if (data?.session) {
+    upsertCloudMirrorRecord('sessions', data.session);
     await commitCloudMutationOnline({
       sessionPatches: [
         {
@@ -1226,7 +1509,7 @@ export async function saveEssayGrade(
 
 export async function fetchServerHealth(): Promise<ServerHealthStats> {
   const res = await fetch('/api/health');
-  return res.json();
+  return parseApiJson<ServerHealthStats>(res, 'Gagal memuat status kesehatan server');
 }
 
 // ==========================================
@@ -1236,14 +1519,18 @@ export async function fetchServerHealth(): Promise<ServerHealthStats> {
 export async function fetchDatabaseConfig(): Promise<{
   config: DatabaseConnectionConfig;
   health: ServerHealthStats;
+  isServerless?: boolean;
   timestamp: string;
 }> {
   try {
     const res = await fetch('/api/db/config');
     if (!res.ok) throw new Error('Gagal mengambil data konfigurasi database');
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) throw new Error('Non-JSON response');
-    return await res.json();
+    const parsed = await tryParseJsonResponse<any>(res);
+    if (!parsed) throw new Error('Non-JSON response');
+    if (parsed.isServerless) {
+      setServerlessRuntimeFlag(true);
+    }
+    return parsed;
   } catch {
     return {
       config: buildFallbackDbConfig(),
@@ -1278,20 +1565,21 @@ export async function saveDatabaseConfig(config: Partial<DatabaseConnectionConfi
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
     });
-    const contentType = res.headers.get('content-type') || '';
+    const parsed = await tryParseJsonResponse<any>(res);
     if (!res.ok) {
       if (mergedFallback.engine === 'firebase_firestore') {
+        applySnapshotToCloudMirror({ dbConfig: mergedFallback });
         updateCloudSyncEngine('firebase_firestore');
         await commitCloudMutationOnline({
           upserts: [{ collection: 'cbt_configs', record: { id: 'database', configType: 'database', payload: mergedFallback } }],
         });
         return { success: true, config: mergedFallback };
       }
-      const err = contentType.includes('application/json') ? await res.json() : {};
-      throw new Error(err.error || 'Gagal menyimpan konfigurasi database');
+      throw new Error(parsed?.error || 'Gagal menyimpan konfigurasi database');
     }
-    const data = contentType.includes('application/json') ? await res.json() : { success: true, config: mergedFallback };
+    const data = parsed || { success: true, config: mergedFallback };
     if (data?.config) {
+      applySnapshotToCloudMirror({ dbConfig: data.config });
       updateCloudSyncEngine(data.config.engine);
       await commitCloudMutationOnline({
         upserts: [{ collection: 'cbt_configs', record: { id: 'database', configType: 'database', payload: data.config } }],
@@ -1300,6 +1588,7 @@ export async function saveDatabaseConfig(config: Partial<DatabaseConnectionConfi
     return data;
   } catch (err) {
     if (mergedFallback.engine === 'firebase_firestore') {
+      applySnapshotToCloudMirror({ dbConfig: mergedFallback });
       updateCloudSyncEngine('firebase_firestore');
       await commitCloudMutationOnline({
         upserts: [{ collection: 'cbt_configs', record: { id: 'database', configType: 'database', payload: mergedFallback } }],
@@ -1326,23 +1615,138 @@ export async function testDatabaseConnection(config?: Partial<DatabaseConnection
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config || {}),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Uji koneksi database gagal');
-  }
-  return res.json();
+  return parseApiJson(res, 'Uji koneksi database gagal');
 }
 
 export function getDatabaseBackupUrl(): string {
   return '/api/db/backup';
 }
 
-export async function fetchFullDatabaseBackup(): Promise<any> {
-  const res = await fetch('/api/db/backup');
-  if (!res.ok) {
-    throw new Error('Gagal mengambil snapshot data CBT dari server');
+const BACKUP_ARRAY_SCOPES = [
+  'rooms',
+  'classes',
+  'subjects',
+  'teachers',
+  'proctors',
+  'students',
+  'questions',
+  'schedules',
+  'sessions',
+  'broadcasts',
+] as const;
+
+export async function fetchFullDatabaseBackup(onlyScopes?: string[]): Promise<any> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads() && (!onlyScopes || onlyScopes.length === 0)) {
+    return buildCloudMirrorBackupPayload();
   }
-  return res.json();
+
+  // Use scoped + paginated backup fetches so Vercel 4.5 MB limit is never exceeded
+  const scopeSet = onlyScopes ? new Set(onlyScopes) : null;
+  const needMeta = !scopeSet || scopeSet.has('config') || scopeSet.has('schoolProfile') || scopeSet.has('dbConfig');
+
+  const combinedData: Record<string, any> = {};
+  let summary: Record<string, any> = {};
+  let appName = 'CBT Asesmen Siswa SMP Negeri 2 Situraja';
+  let schoolName = 'SMP Negeri 2 Situraja';
+  let backupVersion = '2.5.0';
+  let exportedAt = new Date().toISOString();
+
+  if (needMeta) {
+    const metaRes = await fetch('/api/db/backup?scope=meta');
+    const metaPayload = await parseApiJson<any>(metaRes, 'Gagal mengambil metadata snapshot CBT dari server');
+    if (metaPayload?.appName) appName = metaPayload.appName;
+    if (metaPayload?.schoolName) schoolName = metaPayload.schoolName;
+    if (metaPayload?.backupVersion) backupVersion = metaPayload.backupVersion;
+    if (metaPayload?.exportedAt) exportedAt = metaPayload.exportedAt;
+    if (metaPayload?.summary) summary = metaPayload.summary;
+    const mData = metaPayload?.data || {};
+    if (mData.config) combinedData.config = mData.config;
+    if (mData.schoolProfile) combinedData.schoolProfile = mData.schoolProfile;
+    if (mData.dbConfig) combinedData.dbConfig = mData.dbConfig;
+  }
+
+  const targetArrayScopes = BACKUP_ARRAY_SCOPES.filter(s => !scopeSet || scopeSet.has(s));
+  for (const scope of targetArrayScopes) {
+    const collected: any[] = [];
+    let offset = 0;
+    let pageLimit = scope === 'questions' || scope === 'students' ? 60 : 200;
+    let hasMore = true;
+
+    while (hasMore) {
+      const qs = new URLSearchParams({
+        scope,
+        offset: String(offset),
+        limit: String(pageLimit),
+      });
+      const res = await fetch(`/api/db/backup?${qs.toString()}`);
+      if (res.status === 413 && pageLimit > 10) {
+        pageLimit = Math.max(10, Math.floor(pageLimit / 3));
+        continue;
+      }
+      const part = await parseApiJson<any>(res, `Gagal mengambil data ${scope} dari server`);
+      if (part?.summary) summary = part.summary;
+      const chunkList = Array.isArray(part?.data?.[scope]) ? part.data[scope] : [];
+      collected.push(...chunkList);
+      hasMore = Boolean(part?.hasMore) && chunkList.length > 0;
+      offset += chunkList.length;
+    }
+
+    combinedData[scope] = collected;
+  }
+
+  return {
+    appName,
+    schoolName,
+    backupVersion,
+    exportedAt,
+    summary,
+    data: combinedData,
+  };
+}
+
+function splitBackupIntoChunks(
+  rawData: Record<string, any>,
+  maxBytes = SAFE_VERCEL_CHUNK_BYTES
+): Array<{ data: Record<string, any>; appendCollections: string[] }> {
+  const chunks: Array<{ data: Record<string, any>; appendCollections: string[] }> = [];
+
+  // 1. Metadata objects (config, schoolProfile, dbConfig) - split if large logos present
+  const metaKeys = ['config', 'schoolProfile', 'dbConfig'] as const;
+  let currentMeta: Record<string, any> = {};
+  for (const key of metaKeys) {
+    if (rawData[key] === undefined) continue;
+    const candidate = { ...currentMeta, [key]: rawData[key] };
+    if (Object.keys(currentMeta).length > 0 && estimateJsonByteSize(candidate) > maxBytes) {
+      chunks.push({ data: currentMeta, appendCollections: [] });
+      currentMeta = { [key]: rawData[key] };
+    } else {
+      currentMeta = candidate;
+    }
+  }
+  if (Object.keys(currentMeta).length > 0) {
+    chunks.push({ data: currentMeta, appendCollections: [] });
+  }
+
+  // 2. Array collections - slice each large array into byte-budgeted batches
+  for (const col of BACKUP_ARRAY_SCOPES) {
+    const list = rawData[col];
+    if (!Array.isArray(list)) continue;
+    if (list.length === 0) {
+      chunks.push({ data: { [col]: [] }, appendCollections: [] });
+      continue;
+    }
+    const maxItems = col === 'questions' || col === 'students' ? 80 : 200;
+    const batches = chunkArrayByBytes(list, maxBytes, maxItems);
+    batches.forEach((batch, idx) => {
+      chunks.push({
+        data: { [col]: batch },
+        appendCollections: idx > 0 ? [col] : [],
+      });
+    });
+  }
+
+  return chunks;
 }
 
 export async function restoreDatabaseFromBackup(payload: any, syncToCloud = true): Promise<{
@@ -1350,16 +1754,34 @@ export async function restoreDatabaseFromBackup(payload: any, syncToCloud = true
   message: string;
   restoredSummary: any;
 }> {
-  const res = await fetch('/api/db/restore', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal memulihkan database dari backup');
+  const rawData = payload?.data ? payload.data : payload;
+  if (!rawData || typeof rawData !== 'object') {
+    throw new Error('Payload file backup kosong atau tidak valid');
   }
-  const data = await res.json();
+
+  // Update local browser Cloud Mirror immediately so serverless UI always reflects full restored DB
+  applySnapshotToCloudMirror(rawData, { replaceAll: true });
+
+  const chunks = splitBackupIntoChunks(rawData, SAFE_VERCEL_CHUNK_BYTES);
+  let lastResult: any = {
+    success: true,
+    message: 'Restore database berhasil! Seluruh data master, bank soal, dan hasil asesmen telah dipulihkan.',
+    restoredSummary: buildCloudMirrorBackupPayload().summary,
+  };
+
+  for (const chunk of chunks) {
+    const res = await fetch('/api/db/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chunked: true,
+        appendCollections: chunk.appendCollections,
+        data: chunk.data,
+      }),
+    });
+    lastResult = await parseApiJson<any>(res, 'Gagal memulihkan database dari backup');
+  }
+
   if (syncToCloud) {
     await commitCloudMutationOnline({
       scopes: [
@@ -1380,22 +1802,60 @@ export async function restoreDatabaseFromBackup(payload: any, syncToCloud = true
       ],
     });
   }
-  return data;
+  return lastResult;
 }
 
 export async function mergeCloudDataToLocal(payload: {
   data?: Record<string, any>;
   replacedCollections?: string[];
+  upsertCollections?: string[];
 }): Promise<{ success: boolean; updatedKeys: string[] }> {
-  const res = await fetch('/api/db/sync-merge', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+  const rawData = payload?.data || {};
+  const replacedSet = new Set(payload?.replacedCollections || []);
+  const upsertSet = new Set(payload?.upsertCollections || []);
+
+  // Always update persistent IndexedDB Cloud Mirror first (zero payload limit)
+  applySnapshotToCloudMirror(rawData, {
+    replacedCollections: payload?.replacedCollections,
+    upsertCollections: payload?.upsertCollections,
   });
-  if (!res.ok) {
-    throw new Error('Gagal menggabungkan data cloud');
+
+  const chunks = splitBackupIntoChunks(rawData, SAFE_VERCEL_CHUNK_BYTES);
+  const updatedKeySet = new Set<string>();
+
+  for (const chunk of chunks) {
+    const chunkCols = Object.keys(chunk.data);
+    const chunkReplaced = chunkCols.filter(c => replacedSet.has(c) && !chunk.appendCollections.includes(c));
+    const chunkUpsert = Array.from(
+      new Set([
+        ...chunkCols.filter(c => upsertSet.has(c)),
+        ...chunk.appendCollections,
+      ])
+    );
+
+    const res = await fetch('/api/db/sync-merge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: chunk.data,
+        replacedCollections: chunkReplaced,
+        upsertCollections: chunkUpsert,
+        appendCollections: chunk.appendCollections,
+      }),
+    });
+    const part = await parseApiJson<{ success: boolean; updatedKeys: string[] }>(
+      res,
+      'Gagal menggabungkan data cloud'
+    );
+    if (Array.isArray(part?.updatedKeys)) {
+      part.updatedKeys.forEach(k => updatedKeySet.add(k));
+    }
   }
-  return res.json();
+
+  return {
+    success: true,
+    updatedKeys: Array.from(updatedKeySet),
+  };
 }
 
 export async function resetDatabase(mode: 'exam_sessions' | 'full_reset' | 'seed_sample'): Promise<{
@@ -1409,11 +1869,27 @@ export async function resetDatabase(mode: 'exam_sessions' | 'full_reset' | 'seed
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode }),
   });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.error || 'Gagal mereset database');
+  const data = await parseApiJson<{
+    success: boolean;
+    message: string;
+    summary: Record<string, number>;
+    deletedIds?: Record<string, string[]>;
+  }>(res, 'Gagal mereset database');
+
+  if (mode === 'exam_sessions') {
+    clearCloudMirrorCollection('sessions');
+  } else if (mode === 'full_reset') {
+    clearCloudMirrorCollection('students');
+    clearCloudMirrorCollection('questions');
+    clearCloudMirrorCollection('schedules');
+    clearCloudMirrorCollection('sessions');
+  } else if (mode === 'seed_sample') {
+    try {
+      const fresh = await fetchFullDatabaseBackup();
+      if (fresh?.data) applySnapshotToCloudMirror(fresh.data, { replaceAll: true });
+    } catch {}
   }
-  const data = await res.json();
+
   const deletes: { collection: 'sessions' | 'students' | 'questions' | 'schedules'; id: string }[] = [];
   if (data?.deletedIds) {
     for (const col of ['sessions', 'students', 'questions', 'schedules'] as const) {
@@ -1446,10 +1922,7 @@ export interface AdminCredentialsSummary {
 
 export async function fetchAdminCredentials(): Promise<AdminCredentialsSummary> {
   const res = await fetch('/api/admin/credentials');
-  if (!res.ok) {
-    throw new Error('Gagal memuat informasi akun administrator');
-  }
-  return res.json();
+  return parseApiJson<AdminCredentialsSummary>(res, 'Gagal memuat informasi akun administrator');
 }
 
 export async function updateAdminCredentials(payload: {
@@ -1464,11 +1937,10 @@ export async function updateAdminCredentials(payload: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || 'Gagal memperbarui kredensial administrator');
-  }
+  const data = await parseApiJson<{ success: boolean; account: AdminCredentialsSummary }>(
+    res,
+    'Gagal memperbarui kredensial administrator'
+  );
   await commitCloudMutationOnline({ scopes: ['staff_access'] });
   return data;
 }
-

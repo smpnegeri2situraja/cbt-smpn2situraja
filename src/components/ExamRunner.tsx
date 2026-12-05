@@ -17,6 +17,7 @@ import {
   sendExamHeartbeat,
   subscribeRealtimeStream,
 } from '../utils/api.ts';
+import { tryParseJsonResponse } from '../utils/httpSafe.ts';
 import {
   saveActiveExamSnapshot,
   loadOfflineExamSnapshot,
@@ -580,8 +581,10 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
         try {
           const sRes = await fetch(`/api/proctor/sessions?scheduleId=${encodeURIComponent(schedule.id)}`);
           if (sRes.ok) {
-            const list: StudentExamSession[] = await sRes.json();
-            latestSess = list.find(s => s.id === session.id);
+            const list = await tryParseJsonResponse<StudentExamSession[]>(sRes);
+            if (Array.isArray(list)) {
+              latestSess = list.find(s => s.id === session.id);
+            }
           }
         } catch {
           // Use inline score summary if session fetch fails
@@ -805,8 +808,9 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     try {
       const res = await fetch(`/api/proctor/sessions?scheduleId=${encodeURIComponent(schedule.id)}`);
       if (!res.ok) return;
-      const list: StudentExamSession[] = await res.json();
-      const mySession = list.find(s => s.id === session.id);
+      const parsedSessions = await tryParseJsonResponse<StudentExamSession[]>(res);
+      if (!Array.isArray(parsedSessions)) return;
+      const mySession = parsedSessions.find(s => s.id === session.id);
 
       if (mySession) {
         if (mySession.status === 'IN_PROGRESS' && isLockedRef.current) {
@@ -833,7 +837,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
 
       const bcRes = await fetch(`/api/proctor/broadcasts?roomName=${encodeURIComponent(student.roomName)}`);
       if (bcRes.ok) {
-        const bcList = await bcRes.json();
+        const bcList = await tryParseJsonResponse<any[]>(bcRes);
         if (Array.isArray(bcList) && bcList.length > 0) {
           const latest = bcList[bcList.length - 1];
           const ts = latest.timestamp || latest.sentAt || 0;

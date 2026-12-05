@@ -12,6 +12,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, firebaseConfigMeta, handleFirestoreError, OperationType } from '../firebase.ts';
+import { tryParseJsonResponse } from './httpSafe.ts';
 import type {
   BroadcastMessage,
   ClassRoomGroup,
@@ -127,7 +128,7 @@ export async function fetchAndCacheAuthorizedEmails(force = false): Promise<{
   try {
     const res = await fetch('/api/staff/authorized-emails');
     if (res.ok) {
-      const data = await res.json();
+      const data = await tryParseJsonResponse<any>(res);
       if (Array.isArray(data?.emails)) {
         setCachedAuthorizedEmails(data.emails);
       }

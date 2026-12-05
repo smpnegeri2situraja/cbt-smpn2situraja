@@ -1,6 +1,20 @@
 import { auth, subscribeFirebaseAuth } from '../firebase.ts';
 import { StudentExamSession } from '../types/cbt.ts';
 import {
+  applySnapshotToCloudMirror,
+  buildCloudMirrorBackupPayload,
+  ensureCloudMirrorHydrated,
+  setServerlessRuntimeFlag,
+  shouldUseCloudMirrorForReads,
+} from './cloudMirror.ts';
+import {
+  chunkArrayByBytes,
+  estimateJsonByteSize,
+  parseApiJson,
+  SAFE_VERCEL_CHUNK_BYTES,
+  tryParseJsonResponse,
+} from './httpSafe.ts';
+import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   checkFirestoreSeedExists,
   deleteDocsFromFirestore,
@@ -573,12 +587,7 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
       });
 
       if (allowedNonAdminScopes.length > 0 || (currentStaffAccess.isAdmin && hasConfigScopes)) {
-        const res = await fetch('/api/db/backup');
-        if (!res.ok) {
-          throw new Error('Gagal mengambil snapshot lokal untuk sinkronisasi cloud');
-        }
-        const backupPayload = await res.json();
-        const data = backupPayload?.data || backupPayload || {};
+        const data = await fetchScopedBackupDataForSync(allowedNonAdminScopes);
 
         for (const scope of allowedNonAdminScopes) {
           if (scope === 'config' && data.config) {
@@ -683,6 +692,146 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
   }
 }
 
+const ALL_SYNC_ARRAY_COLS = [
+  'rooms',
+  'classes',
+  'subjects',
+  'teachers',
+  'proctors',
+  'students',
+  'questions',
+  'schedules',
+  'sessions',
+  'broadcasts',
+] as const;
+
+async function fetchScopedBackupDataForSync(scopes?: SyncScope[]): Promise<Record<string, any>> {
+  await ensureCloudMirrorHydrated();
+  if (shouldUseCloudMirrorForReads()) {
+    return buildCloudMirrorBackupPayload().data;
+  }
+
+  const scopeSet = scopes ? new Set<string>(scopes) : null;
+  const needMeta = !scopeSet || scopeSet.has('config') || scopeSet.has('schoolProfile') || scopeSet.has('dbConfig');
+  const combined: Record<string, any> = {};
+
+  if (needMeta) {
+    const metaRes = await fetch('/api/db/backup?scope=meta');
+    const metaJson = await parseApiJson<any>(metaRes, 'Gagal mengambil metadata snapshot lokal');
+    const mData = metaJson?.data || {};
+    if (mData.config) combined.config = mData.config;
+    if (mData.schoolProfile) combined.schoolProfile = mData.schoolProfile;
+    if (mData.dbConfig) combined.dbConfig = mData.dbConfig;
+  }
+
+  const targetCols = ALL_SYNC_ARRAY_COLS.filter(c => !scopeSet || scopeSet.has(c));
+  for (const col of targetCols) {
+    const collected: any[] = [];
+    let offset = 0;
+    let pageLimit = col === 'questions' || col === 'students' ? 60 : 200;
+    let hasMore = true;
+
+    while (hasMore) {
+      const qs = new URLSearchParams({
+        scope: col,
+        offset: String(offset),
+        limit: String(pageLimit),
+      });
+      const res = await fetch(`/api/db/backup?${qs.toString()}`);
+      if (res.status === 413 && pageLimit > 10) {
+        pageLimit = Math.max(10, Math.floor(pageLimit / 3));
+        continue;
+      }
+      const part = await parseApiJson<any>(res, `Gagal mengambil snapshot ${col} lokal`);
+      const list = Array.isArray(part?.data?.[col]) ? part.data[col] : [];
+      collected.push(...list);
+      hasMore = Boolean(part?.hasMore) && list.length > 0;
+      offset += list.length;
+    }
+
+    combined[col] = collected;
+  }
+
+  return combined;
+}
+
+async function pushSyncMergeChunked(payload: {
+  data: Record<string, any>;
+  replacedCollections: string[];
+  upsertCollections: string[];
+}): Promise<string[]> {
+  const { data, replacedCollections, upsertCollections } = payload;
+
+  // Always update IndexedDB Cloud Mirror first so serverless clients immediately reflect full live DB
+  applySnapshotToCloudMirror(data, {
+    replacedCollections,
+    upsertCollections,
+  });
+
+  const replacedSet = new Set(replacedCollections);
+  const upsertSet = new Set(upsertCollections);
+  const chunks: Array<{ data: Record<string, any>; appendCollections: string[] }> = [];
+
+  let currentMeta: Record<string, any> = {};
+  for (const key of ['config', 'schoolProfile', 'dbConfig'] as const) {
+    if (data[key] === undefined) continue;
+    const candidate = { ...currentMeta, [key]: data[key] };
+    if (Object.keys(currentMeta).length > 0 && estimateJsonByteSize(candidate) > SAFE_VERCEL_CHUNK_BYTES) {
+      chunks.push({ data: currentMeta, appendCollections: [] });
+      currentMeta = { [key]: data[key] };
+    } else {
+      currentMeta = candidate;
+    }
+  }
+  if (Object.keys(currentMeta).length > 0) {
+    chunks.push({ data: currentMeta, appendCollections: [] });
+  }
+
+  for (const col of ALL_SYNC_ARRAY_COLS) {
+    const list = data[col];
+    if (!Array.isArray(list)) continue;
+    if (list.length === 0) {
+      chunks.push({ data: { [col]: [] }, appendCollections: [] });
+      continue;
+    }
+    const maxItems = col === 'questions' || col === 'students' ? 80 : 200;
+    const batches = chunkArrayByBytes(list, SAFE_VERCEL_CHUNK_BYTES, maxItems);
+    batches.forEach((batch, idx) => {
+      chunks.push({
+        data: { [col]: batch },
+        appendCollections: idx > 0 ? [col] : [],
+      });
+    });
+  }
+
+  const updatedKeySet = new Set<string>();
+  for (const chunk of chunks) {
+    const cols = Object.keys(chunk.data);
+    const chunkReplaced = cols.filter(c => replacedSet.has(c) && !chunk.appendCollections.includes(c));
+    const chunkUpsert = Array.from(
+      new Set([...cols.filter(c => upsertSet.has(c)), ...chunk.appendCollections])
+    );
+    const res = await fetch('/api/db/sync-merge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: chunk.data,
+        replacedCollections: chunkReplaced,
+        upsertCollections: chunkUpsert,
+        appendCollections: chunk.appendCollections,
+      }),
+    });
+    if (res.ok) {
+      const part = await tryParseJsonResponse<{ updatedKeys?: string[] }>(res);
+      if (Array.isArray(part?.updatedKeys)) {
+        part.updatedKeys.forEach(k => updatedKeySet.add(k));
+      }
+    }
+  }
+
+  return Array.from(updatedKeySet);
+}
+
 export async function forceFlushCloudSync(): Promise<boolean> {
   if (flushTimer) {
     clearTimeout(flushTimer);
@@ -755,14 +904,11 @@ async function applyInboundSnapshotsToLocal(): Promise<void> {
   if (Object.keys(patchData).length === 0) return;
 
   try {
-    const res = await fetch('/api/db/sync-merge', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: patchData, replacedCollections, upsertCollections }),
+    const updatedKeys = await pushSyncMergeChunked({
+      data: patchData,
+      replacedCollections,
+      upsertCollections,
     });
-    if (!res.ok) return;
-    const result = await res.json();
-    const updatedKeys: string[] = Array.isArray(result?.updatedKeys) ? result.updatedKeys : [];
     if (updatedKeys.length === 0) return;
 
     const q = loadQueue();
@@ -772,13 +918,17 @@ async function applyInboundSnapshotsToLocal(): Promise<void> {
     emitStatus();
 
     if (updatedKeys.includes('config')) {
-      try {
-        const cfgRes = await fetch('/api/config');
-        if (cfgRes.ok) {
-          const freshCfg = await cfgRes.json();
-          window.dispatchEvent(new CustomEvent('cbt_config_updated', { detail: freshCfg }));
-        }
-      } catch {}
+      if (patchData.config) {
+        window.dispatchEvent(new CustomEvent('cbt_config_updated', { detail: patchData.config }));
+      } else {
+        try {
+          const cfgRes = await fetch('/api/config');
+          const freshCfg = cfgRes.ok ? await tryParseJsonResponse(cfgRes) : null;
+          if (freshCfg) {
+            window.dispatchEvent(new CustomEvent('cbt_config_updated', { detail: freshCfg }));
+          }
+        } catch {}
+      }
     }
 
     window.dispatchEvent(
@@ -811,11 +961,9 @@ function startServerRevisionPoller(): void {
   void (async () => {
     try {
       const res = await fetch('/api/db/revision');
-      if (res.ok) {
-        const data = await res.json();
-        if (typeof data?.revision === 'number') {
-          lastObservedServerRevision = data.revision;
-        }
+      const data = res.ok ? await tryParseJsonResponse<any>(res) : null;
+      if (typeof data?.revision === 'number') {
+        lastObservedServerRevision = data.revision;
       }
     } catch {}
   })();
@@ -825,8 +973,8 @@ function startServerRevisionPoller(): void {
     void (async () => {
       try {
         const res = await fetch('/api/db/revision');
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = res.ok ? await tryParseJsonResponse<any>(res) : null;
+        if (!data) return;
         const rev = Number(data?.revision) || 0;
         if (rev > lastObservedServerRevision) {
           lastObservedServerRevision = rev;
@@ -888,35 +1036,32 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
         isRestoringOrSeeding = true;
         isSyncing = true;
         emitStatus();
-        const backupRes = await fetch('/api/db/backup');
-        if (backupRes.ok) {
-          const backupPayload = await backupRes.json();
-          for (const col of [
-            'cbt_configs',
-            'staff_access',
-            'rooms',
-            'classes',
-            'subjects',
-            'teachers',
-            'proctors',
-            'students',
-            'questions',
-            'schedules',
-            'sessions',
-            'broadcasts',
-          ] as FirestoreCollectionName[]) {
-            markPushed(col);
-          }
-          const result = await syncAllCbtDataToFirestore(backupPayload);
-          const q = loadQueue();
-          q.dirtyScopes = [];
-          q.upserts = [];
-          q.sessionPatches = [];
-          q.deletes = [];
-          q.lastSyncedAt = result.syncedAt;
-          q.lastError = null;
-          saveQueue(q);
+        const backupData = await fetchScopedBackupDataForSync();
+        for (const col of [
+          'cbt_configs',
+          'staff_access',
+          'rooms',
+          'classes',
+          'subjects',
+          'teachers',
+          'proctors',
+          'students',
+          'questions',
+          'schedules',
+          'sessions',
+          'broadcasts',
+        ] as FirestoreCollectionName[]) {
+          markPushed(col);
         }
+        const result = await syncAllCbtDataToFirestore({ data: backupData });
+        const q = loadQueue();
+        q.dirtyScopes = [];
+        q.upserts = [];
+        q.sessionPatches = [];
+        q.deletes = [];
+        q.lastSyncedAt = result.syncedAt;
+        q.lastError = null;
+        saveQueue(q);
       } else if (exists && canSyncNow()) {
         // Ensure staff_access directory is synced cleanly on admin session connect
         await syncStaffAccessDirectoryToFirestore().catch(() => 0);
@@ -993,10 +1138,10 @@ export async function pullAndMergeAuthorizedCloudData(): Promise<void> {
     }
 
     if (Object.keys(patchData).length > 0) {
-      await fetch('/api/db/sync-merge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ data: patchData, replacedCollections: [], upsertCollections }),
+      await pushSyncMergeChunked({
+        data: patchData,
+        replacedCollections: [],
+        upsertCollections,
       });
     }
   } catch (err) {
@@ -1006,13 +1151,15 @@ export async function pullAndMergeAuthorizedCloudData(): Promise<void> {
 
 export async function refreshCloudConnectionAndListeners(): Promise<void> {
   if (!started) return;
+  await ensureCloudMirrorHydrated();
   try {
     const res = await fetch('/api/db/config');
-    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
-      const data = await res.json();
-      if (data?.config?.engine) {
-        currentEngine = data.config.engine;
-      }
+    const data = res.ok ? await tryParseJsonResponse<any>(res) : null;
+    if (data?.isServerless) {
+      setServerlessRuntimeFlag(true);
+    }
+    if (data?.config?.engine) {
+      currentEngine = data.config.engine;
     }
   } catch {
     // Keep existing engine setting
@@ -1032,6 +1179,7 @@ export function startCloudSyncEngine(): () => void {
     return () => {};
   }
   started = true;
+  void ensureCloudMirrorHydrated();
 
   const handleOnline = () => {
     emitStatus();

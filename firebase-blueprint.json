@@ -1,0 +1,407 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Pengguna administrator CBT yang memiliki hak penuh pengelolaan Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "StaffAccess": {
+      "title": "StaffAccess",
+      "description": "Direktori hak akses Google Full Online untuk Admin, Guru Mapel, dan Pengawas.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "guru", "pengawas", "panitia"],
+          "maxLength": 20
+        },
+        "roles": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["admin", "guru", "pengawas", "panitia"] }
+        },
+        "staffId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "status": { "type": "string", "enum": ["Aktif", "Nonaktif"], "maxLength": 20 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "email", "role", "roles", "status", "updatedAt", "updatedBy"]
+    },
+    "ConnectionCheck": {
+      "title": "ConnectionCheck",
+      "description": "Dokumen uji konektivitas dan latensi baca/tulis Firestore.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": ["status", "updatedAt", "updatedBy"]
+    },
+    "CbtConfigRecord": {
+      "title": "CbtConfigRecord",
+      "description": "Konfigurasi sistem CBT, profil sekolah, serta pengaturan koneksi database.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "configType": {
+          "type": "string",
+          "enum": ["system", "schoolProfile", "database"],
+          "maxLength": 40
+        },
+        "payload": {
+          "type": "object",
+          "description": "Objek konfigurasi terstruktur tanpa serialisasi string JSON."
+        },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": ["id", "configType", "payload", "updatedAt", "updatedBy"]
+    },
+    "ExamRoom": {
+      "title": "ExamRoom",
+      "description": "Data ruang laboratorium komputer atau ruang pelaksanaan asesmen.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "maxLength": 40 },
+        "name": { "type": "string", "maxLength": 120 },
+        "capacity": { "type": "number" },
+        "computerCount": { "type": "number" },
+        "serverHost": { "type": "string", "maxLength": 120 },
+        "proctorName": { "type": "string", "maxLength": 120 },
+        "sessionCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Siap", "Digunakan", "Perbaikan"], "maxLength": 30 },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "code", "name", "capacity", "computerCount", "sessionCount", "status", "updatedAt", "updatedBy"]
+    },
+    "ClassRoomGroup": {
+      "title": "ClassRoomGroup",
+      "description": "Data rombongan belajar / kelas peserta asesmen.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 80 },
+        "gradeLevel": { "type": "string", "maxLength": 40 },
+        "homeroomTeacher": { "type": "string", "maxLength": 120 },
+        "roomName": { "type": "string", "maxLength": 120 },
+        "capacity": { "type": "number" },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Aktif", "Nonaktif"], "maxLength": 20 },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "name", "gradeLevel", "updatedAt", "updatedBy"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Data mata pelajaran dan KKM asesmen.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "maxLength": 40 },
+        "name": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 80 },
+        "kkm": { "type": "number" },
+        "gradeLevel": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Aktif", "Nonaktif"], "maxLength": 20 },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "code", "name", "updatedAt", "updatedBy"]
+    },
+    "Teacher": {
+      "title": "Teacher",
+      "description": "Data guru mata pelajaran pengampu bank soal beserta kelas/rombel target per mapel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nip": { "type": "string", "maxLength": 50 },
+        "name": { "type": "string", "maxLength": 120 },
+        "subject": { "type": "string", "maxLength": 500 },
+        "teachingAssignments": { "type": "array" },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Aktif", "Nonaktif"], "maxLength": 20 },
+        "isPanitia": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "nip", "name", "subject", "updatedAt", "updatedBy"]
+    },
+    "Proctor": {
+      "title": "Proctor",
+      "description": "Data pengawas ruang ujian CBT.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "roomName": { "type": "string", "maxLength": 120 },
+        "code": { "type": "string", "maxLength": 40 },
+        "nip": { "type": "string", "maxLength": 50 },
+        "email": { "type": "string", "maxLength": 160 },
+        "pin": { "type": "string", "maxLength": 30 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Standby", "Bertugas", "Selesai"], "maxLength": 30 },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "name", "roomName", "code", "updatedAt", "updatedBy"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Data peserta didik (kapasitas 500+ siswa) termasuk sesi ujian.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nisn": { "type": "string", "maxLength": 40 },
+        "noPeserta": { "type": "string", "maxLength": 60 },
+        "name": { "type": "string", "maxLength": 150 },
+        "classRoom": { "type": "string", "maxLength": 60 },
+        "roomName": { "type": "string", "maxLength": 100 },
+        "sessionShift": { "type": "string", "maxLength": 40 },
+        "gender": { "type": "string", "enum": ["L", "P"], "maxLength": 5 },
+        "photoUrl": { "type": "string", "maxLength": 150000 },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "nisn", "noPeserta", "name", "classRoom", "roomName", "gender", "updatedAt", "updatedBy"]
+    },
+    "Question": {
+      "title": "Question",
+      "description": "Butir soal bank soal asesmen CBT (PG, PG Kompleks, Menjodohkan, Isian, Benar/Salah, Uraian).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["pg", "pg_kompleks", "menjodohkan", "isian", "benar_salah", "uraian"], "maxLength": 30 },
+        "questionText": { "type": "string", "maxLength": 20000 },
+        "topic": { "type": "string", "maxLength": 160 },
+        "level": { "type": "string", "maxLength": 20 },
+        "targetClasses": { "type": "array" },
+        "gradeLevel": { "type": "string", "maxLength": 40 },
+        "imageUrl": { "type": "string", "maxLength": 300000 },
+        "audioUrl": { "type": "string", "maxLength": 2000 },
+        "videoUrl": { "type": "string", "maxLength": 2000 },
+        "formulaLatex": { "type": "string", "maxLength": 5000 },
+        "options": { "type": "array" },
+        "correctAnswer": { "type": "object" },
+        "matchingPairs": { "type": "array" },
+        "trueFalseItems": { "type": "array" },
+        "rubric": { "type": "array" },
+        "explanation": { "type": "string", "maxLength": 10000 },
+        "points": { "type": "number" },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "subjectId", "type", "questionText", "points", "updatedAt", "updatedBy"]
+    },
+    "ExamSchedule": {
+      "title": "ExamSchedule",
+      "description": "Jadwal pelaksanaan asesmen, token ujian, aturan sesi, dan paket soal.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 200 },
+        "subjectId": { "type": "string", "maxLength": 128 },
+        "subjectName": { "type": "string", "maxLength": 120 },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "gradeLevel": { "type": "string", "maxLength": 40 },
+        "targetClasses": { "type": "array" },
+        "sessionShift": { "type": "string", "maxLength": 40 },
+        "token": { "type": "string", "maxLength": 30 },
+        "date": { "type": "string", "maxLength": 30 },
+        "startTime": { "type": "string", "maxLength": 20 },
+        "endDate": { "type": "string", "maxLength": 30 },
+        "endTime": { "type": "string", "maxLength": 20 },
+        "autoScheduleMode": { "type": "boolean" },
+        "durationMinutes": { "type": "number" },
+        "lateToleranceMinutes": { "type": "number" },
+        "finishLockMinutesBeforeEnd": { "type": "number" },
+        "questionIds": { "type": "array" },
+        "status": { "type": "string", "enum": ["draft", "active", "finished"], "maxLength": 20 },
+        "kkm": { "type": "number" },
+        "shuffleQuestions": { "type": "boolean" },
+        "shuffleOptions": { "type": "boolean" },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "title", "subjectId", "subjectName", "token", "date", "startTime", "endTime", "durationMinutes", "status", "kkm", "updatedAt", "updatedBy"]
+    },
+    "StudentExamSession": {
+      "title": "StudentExamSession",
+      "description": "Sesi pengerjaan ujian siswa beserta jawaban, pelanggaran, dan nilai.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scheduleId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentNisn": { "type": "string", "maxLength": 40 },
+        "studentName": { "type": "string", "maxLength": 150 },
+        "studentClass": { "type": "string", "maxLength": 60 },
+        "roomName": { "type": "string", "maxLength": 100 },
+        "sessionShift": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["NOT_STARTED", "IN_PROGRESS", "LOCKED", "SUBMITTED", "DISQUALIFIED"], "maxLength": 30 },
+        "startedAt": { "type": "number" },
+        "finishedAt": { "type": "number" },
+        "remainingSeconds": { "type": "number" },
+        "answers": { "type": "object" },
+        "doubtfulAnswers": { "type": "object" },
+        "essayCorrections": { "type": "object" },
+        "violations": { "type": "array" },
+        "lockCount": { "type": "number" },
+        "unlockLog": { "type": "array" },
+        "score": { "type": "number" },
+        "totalPoints": { "type": "number" },
+        "gradePercentage": { "type": "number" },
+        "aiSnapshots": { "type": "array" },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "scheduleId", "studentId", "studentName", "status", "remainingSeconds", "updatedAt", "updatedBy"]
+    },
+    "BroadcastMessage": {
+      "title": "BroadcastMessage",
+      "description": "Pesan pengumuman / siaran pengawas dan admin untuk ruang ujian.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "message": { "type": "string", "maxLength": 2000 },
+        "roomName": { "type": "string", "maxLength": 120 },
+        "senderName": { "type": "string", "maxLength": 150 },
+        "senderRole": { "type": "string", "enum": ["admin", "guru", "pengawas", "panitia", "siswa"], "maxLength": 20 },
+        "targetClass": { "type": "string", "maxLength": 80 },
+        "sentAt": { "type": "number" },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "message", "roomName", "sentAt", "updatedAt", "updatedBy"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Daftar administrator CBT terverifikasi."
+    },
+    "/staff_access/{accessId}": {
+      "schema": { "$ref": "#/entities/StaffAccess" },
+      "description": "Direktori hak akses staf Google (Admin, Guru Mapel, Pengawas) untuk operasi Full Online."
+    },
+    "/test/connection": {
+      "schema": { "$ref": "#/entities/ConnectionCheck" },
+      "description": "Dokumen uji koneksi startup Firestore."
+    },
+    "/cbt_configs/{configId}": {
+      "schema": { "$ref": "#/entities/CbtConfigRecord" },
+      "description": "Konfigurasi sistem, profil sekolah, dan parameter database."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/ExamRoom" },
+      "description": "Koleksi ruang ujian CBT."
+    },
+    "/classes/{classId}": {
+      "schema": { "$ref": "#/entities/ClassRoomGroup" },
+      "description": "Koleksi rombongan belajar / kelas."
+    },
+    "/subjects/{subjectId}": {
+      "schema": { "$ref": "#/entities/Subject" },
+      "description": "Koleksi mata pelajaran."
+    },
+    "/teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/Teacher" },
+      "description": "Koleksi guru mata pelajaran."
+    },
+    "/proctors/{proctorId}": {
+      "schema": { "$ref": "#/entities/Proctor" },
+      "description": "Koleksi pengawas ruang ujian."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Koleksi data 500+ siswa peserta asesmen."
+    },
+    "/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/Question" },
+      "description": "Koleksi bank soal asesmen CBT."
+    },
+    "/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ExamSchedule" },
+      "description": "Koleksi jadwal asesmen CBT."
+    },
+    "/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/StudentExamSession" },
+      "description": "Koleksi sesi ujian siswa, jawaban, dan log pelanggaran."
+    },
+    "/broadcasts/{broadcastId}": {
+      "schema": { "$ref": "#/entities/BroadcastMessage" },
+      "description": "Koleksi pesan siaran pengawas dan admin."
+    }
+  }
+}

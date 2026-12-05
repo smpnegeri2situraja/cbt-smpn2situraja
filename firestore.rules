@@ -1,0 +1,614 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==========================================
+    // Hardened Global Helper Primitives
+    // ==========================================
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function emailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function emailAccessKey() {
+      return emailLower().replace('[^a-z0-9_-]', '_');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'smpnegeri2situraja@gmail.com';
+    }
+
+    function staffAccessPath() {
+      return /databases/$(database)/documents/staff_access/$(emailAccessKey());
+    }
+
+    function hasActiveStaffAccess() {
+      return isVerifiedUser()
+        && exists(staffAccessPath())
+        && get(staffAccessPath()).data.email == emailLower()
+        && get(staffAccessPath()).data.status == 'Aktif';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)))
+        || (hasActiveStaffAccess() && (
+          get(staffAccessPath()).data.role == 'admin'
+          || ('roles' in get(staffAccessPath()).data && 'admin' in get(staffAccessPath()).data.roles)
+        ));
+    }
+
+    function isPanitiaStaff() {
+      return isAdmin() || (hasActiveStaffAccess() && (
+        get(staffAccessPath()).data.role == 'panitia'
+        || ('roles' in get(staffAccessPath()).data && 'panitia' in get(staffAccessPath()).data.roles)
+      ));
+    }
+
+    function isTeacherStaff() {
+      return isAdmin() || isPanitiaStaff() || (hasActiveStaffAccess() && (
+        get(staffAccessPath()).data.role == 'guru'
+        || ('roles' in get(staffAccessPath()).data && 'guru' in get(staffAccessPath()).data.roles)
+      ));
+    }
+
+    function isProctorStaff() {
+      return isAdmin() || isPanitiaStaff() || (hasActiveStaffAccess() && (
+        get(staffAccessPath()).data.role == 'pengawas'
+        || ('roles' in get(staffAccessPath()).data && 'pengawas' in get(staffAccessPath()).data.roles)
+      ));
+    }
+
+    function hasAuthorizedEmailInResource() {
+      return 'authorizedEmails' in resource.data
+        && resource.data.authorizedEmails is list
+        && resource.data.authorizedEmails.size() <= 200
+        && emailLower() in resource.data.authorizedEmails;
+    }
+
+    // List checks without get()/exists() to prevent O(n) read amplification
+    function canListSharedResource() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'smpnegeri2situraja@gmail.com'
+        || resource.data.updatedBy == request.auth.uid
+        || hasAuthorizedEmailInResource()
+      );
+    }
+
+    function canListStaffSelfOrAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'smpnegeri2situraja@gmail.com'
+        || resource.data.updatedBy == request.auth.uid
+        || ('email' in resource.data && resource.data.email == emailLower())
+      );
+    }
+
+    function isValidOwnerStamp(data) {
+      return data.updatedBy is string
+        && data.updatedBy.size() >= 1
+        && data.updatedBy.size() <= 128
+        && data.updatedBy == request.auth.uid
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || data[key] is number;
+    }
+
+    function isOptionalBoundedList(data, key, maxLen) {
+      return !(key in data) || (data[key] is list && data[key].size() <= maxLen);
+    }
+
+    function isOptionalBoundedMap(data, key, maxLen) {
+      return !(key in data) || (data[key] is map && data[key].size() <= maxLen);
+    }
+
+    function isOptionalAuthorizedEmails(data) {
+      return !('authorizedEmails' in data) || (
+        data.authorizedEmails is list
+        && data.authorizedEmails.size() <= 200
+        && (data.authorizedEmails.size() == 0 || data.authorizedEmails[0] is string)
+      );
+    }
+
+    // ==========================================
+    // Entity Validation Blueprints
+    // ==========================================
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.role == 'admin'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStaffAccess(data) {
+      return data.keys().hasAll(['id', 'email', 'role', 'roles', 'status', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'email', 'role', 'roles', 'staffId', 'name', 'status', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.role in ['admin', 'guru', 'pengawas', 'panitia']
+        && data.roles is list && data.roles.size() >= 1 && data.roles.size() <= 4
+        && data.roles[0] in ['admin', 'guru', 'pengawas', 'panitia']
+        && isOptionalString(data, 'staffId', 128)
+        && isOptionalString(data, 'name', 150)
+        && data.status in ['Aktif', 'Nonaktif']
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidConnectionCheck(data) {
+      return data.keys().hasAll(['status', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['status', 'updatedAt', 'updatedBy'])
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 40
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidCbtConfig(data) {
+      return data.keys().hasAll(['id', 'configType', 'payload', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'configType', 'payload', 'authorizedEmails', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.configType in ['system', 'schoolProfile', 'database']
+        && data.payload is map && data.payload.size() <= 60
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidExamRoom(data) {
+      return data.keys().hasAll(['id', 'code', 'name', 'capacity', 'computerCount', 'sessionCount', 'status', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'code', 'name', 'capacity', 'computerCount', 'serverHost', 'proctorName', 'sessionCount', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.code is string && data.code.size() <= 40
+        && data.name is string && data.name.size() <= 120
+        && data.capacity is number && data.capacity >= 0 && data.capacity <= 5000
+        && data.computerCount is number && data.computerCount >= 0 && data.computerCount <= 5000
+        && data.sessionCount is number && data.sessionCount >= 0 && data.sessionCount <= 20
+        && data.status in ['Siap', 'Digunakan', 'Perbaikan']
+        && isOptionalString(data, 'serverHost', 120)
+        && isOptionalString(data, 'proctorName', 120)
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidClassRoomGroup(data) {
+      return data.keys().hasAll(['id', 'name', 'gradeLevel', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'name', 'gradeLevel', 'homeroomTeacher', 'roomName', 'capacity', 'academicYear', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() <= 80
+        && data.gradeLevel is string && data.gradeLevel.size() <= 40
+        && isOptionalString(data, 'homeroomTeacher', 120)
+        && isOptionalString(data, 'roomName', 120)
+        && isOptionalNumber(data, 'capacity')
+        && isOptionalString(data, 'academicYear', 40)
+        && (!('status' in data) || data.status in ['Aktif', 'Nonaktif'])
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidSubject(data) {
+      return data.keys().hasAll(['id', 'code', 'name', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'code', 'name', 'category', 'kkm', 'gradeLevel', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.code is string && data.code.size() <= 40
+        && data.name is string && data.name.size() <= 120
+        && isOptionalString(data, 'category', 80)
+        && isOptionalNumber(data, 'kkm')
+        && isOptionalString(data, 'gradeLevel', 40)
+        && (!('status' in data) || data.status in ['Aktif', 'Nonaktif'])
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidTeacher(data) {
+      return data.keys().hasAll(['id', 'nip', 'name', 'subject', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'nip', 'name', 'subject', 'teachingAssignments', 'email', 'phone', 'status', 'isPanitia', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.nip is string && data.nip.size() <= 50
+        && data.name is string && data.name.size() <= 120
+        && data.subject is string && data.subject.size() <= 500
+        && isOptionalBoundedList(data, 'teachingAssignments', 30)
+        && (!('teachingAssignments' in data) || data.teachingAssignments.size() == 0 || (
+          data.teachingAssignments[0] is map
+          && data.teachingAssignments[0].keys().hasAll(['subject', 'targetClasses'])
+          && data.teachingAssignments[0].keys().hasOnly(['subject', 'targetClasses'])
+          && data.teachingAssignments[0].subject is string
+          && data.teachingAssignments[0].subject.size() <= 120
+          && data.teachingAssignments[0].targetClasses is list
+          && data.teachingAssignments[0].targetClasses.size() <= 60
+        ))
+        && isOptionalString(data, 'email', 160)
+        && isOptionalString(data, 'phone', 40)
+        && (!('status' in data) || data.status in ['Aktif', 'Nonaktif'])
+        && isOptionalBool(data, 'isPanitia')
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidProctor(data) {
+      return data.keys().hasAll(['id', 'name', 'roomName', 'code', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'name', 'roomName', 'code', 'nip', 'email', 'pin', 'phone', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() <= 120
+        && data.roomName is string && data.roomName.size() <= 120
+        && data.code is string && data.code.size() <= 40
+        && isOptionalString(data, 'nip', 50)
+        && isOptionalString(data, 'email', 160)
+        && isOptionalString(data, 'pin', 30)
+        && isOptionalString(data, 'phone', 40)
+        && (!('status' in data) || data.status in ['Standby', 'Bertugas', 'Selesai'])
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidStudent(data) {
+      return data.keys().hasAll(['id', 'nisn', 'noPeserta', 'name', 'classRoom', 'roomName', 'gender', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['id', 'nisn', 'noPeserta', 'name', 'classRoom', 'roomName', 'sessionShift', 'gender', 'photoUrl', 'authorizedEmails', 'updatedAt', 'updatedBy'])
+        && isValidId(data.id)
+        && data.nisn is string && data.nisn.size() <= 40
+        && data.noPeserta is string && data.noPeserta.size() <= 60
+        && data.name is string && data.name.size() <= 150
+        && data.classRoom is string && data.classRoom.size() <= 60
+        && data.roomName is string && data.roomName.size() <= 100
+        && data.gender in ['L', 'P']
+        && isOptionalString(data, 'sessionShift', 40)
+        && isOptionalString(data, 'photoUrl', 150000)
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidQuestion(data) {
+      return data.keys().hasAll(['id', 'subjectId', 'type', 'questionText', 'points', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly([
+          'id', 'subjectId', 'type', 'questionText', 'topic', 'level', 'targetClasses',
+          'gradeLevel', 'imageUrl', 'audioUrl', 'videoUrl', 'formulaLatex', 'options',
+          'correctAnswer', 'matchingPairs', 'trueFalseItems', 'rubric', 'explanation',
+          'points', 'authorizedEmails', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id)
+        && data.subjectId is string && data.subjectId.size() <= 128
+        && data.type in ['pg', 'pg_kompleks', 'menjodohkan', 'isian', 'benar_salah', 'uraian']
+        && data.questionText is string && data.questionText.size() <= 20000
+        && data.points is number && data.points >= 0 && data.points <= 1000
+        && isOptionalString(data, 'topic', 160)
+        && isOptionalString(data, 'level', 20)
+        && isOptionalBoundedList(data, 'targetClasses', 60)
+        && isOptionalString(data, 'gradeLevel', 40)
+        && isOptionalString(data, 'imageUrl', 300000)
+        && isOptionalString(data, 'audioUrl', 2000)
+        && isOptionalString(data, 'videoUrl', 2000)
+        && isOptionalString(data, 'formulaLatex', 5000)
+        && isOptionalBoundedList(data, 'options', 20)
+        && (!('correctAnswer' in data) || data.correctAnswer == null || (data.correctAnswer is string && data.correctAnswer.size() <= 2000) || (data.correctAnswer is list && data.correctAnswer.size() <= 20) || (data.correctAnswer is map && data.correctAnswer.size() <= 50))
+        && isOptionalBoundedList(data, 'matchingPairs', 30)
+        && isOptionalBoundedList(data, 'trueFalseItems', 30)
+        && isOptionalBoundedList(data, 'rubric', 20)
+        && isOptionalString(data, 'explanation', 10000)
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidExamSchedule(data) {
+      return data.keys().hasAll(['id', 'title', 'subjectId', 'subjectName', 'token', 'date', 'startTime', 'endTime', 'durationMinutes', 'status', 'kkm', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly([
+          'id', 'title', 'subjectId', 'subjectName', 'teacherId', 'teacherName',
+          'gradeLevel', 'targetClasses', 'sessionShift', 'token', 'date', 'startTime',
+          'endDate', 'endTime', 'autoScheduleMode', 'durationMinutes', 'lateToleranceMinutes',
+          'finishLockMinutesBeforeEnd', 'questionIds', 'status', 'kkm', 'shuffleQuestions', 'shuffleOptions',
+          'authorizedEmails', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() <= 200
+        && data.subjectId is string && data.subjectId.size() <= 128
+        && data.subjectName is string && data.subjectName.size() <= 120
+        && isOptionalString(data, 'teacherId', 128)
+        && isOptionalString(data, 'teacherName', 120)
+        && isOptionalString(data, 'gradeLevel', 40)
+        && isOptionalBoundedList(data, 'targetClasses', 60)
+        && isOptionalString(data, 'sessionShift', 40)
+        && data.token is string && data.token.size() <= 30
+        && data.date is string && data.date.size() <= 30
+        && data.startTime is string && data.startTime.size() <= 20
+        && isOptionalString(data, 'endDate', 30)
+        && data.endTime is string && data.endTime.size() <= 20
+        && isOptionalBool(data, 'autoScheduleMode')
+        && data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 600
+        && isOptionalNumber(data, 'lateToleranceMinutes')
+        && isOptionalNumber(data, 'finishLockMinutesBeforeEnd')
+        && isOptionalBoundedList(data, 'questionIds', 500)
+        && data.status in ['draft', 'active', 'finished']
+        && data.kkm is number && data.kkm >= 0 && data.kkm <= 100
+        && isOptionalBool(data, 'shuffleQuestions')
+        && isOptionalBool(data, 'shuffleOptions')
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidStudentExamSession(data) {
+      return data.keys().hasAll(['id', 'scheduleId', 'studentId', 'studentName', 'status', 'remainingSeconds', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly([
+          'id', 'scheduleId', 'studentId', 'studentNisn', 'studentName', 'studentClass',
+          'roomName', 'sessionShift', 'status', 'startedAt', 'finishedAt', 'remainingSeconds',
+          'answers', 'doubtfulAnswers', 'essayCorrections', 'violations', 'lockCount',
+          'unlockLog', 'score', 'totalPoints', 'gradePercentage', 'aiSnapshots',
+          'authorizedEmails', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id)
+        && data.scheduleId is string && data.scheduleId.size() <= 128
+        && data.studentId is string && data.studentId.size() <= 128
+        && isOptionalString(data, 'studentNisn', 40)
+        && data.studentName is string && data.studentName.size() <= 150
+        && isOptionalString(data, 'studentClass', 60)
+        && isOptionalString(data, 'roomName', 100)
+        && isOptionalString(data, 'sessionShift', 40)
+        && data.status in ['NOT_STARTED', 'IN_PROGRESS', 'LOCKED', 'SUBMITTED', 'DISQUALIFIED']
+        && isOptionalNumber(data, 'startedAt')
+        && isOptionalNumber(data, 'finishedAt')
+        && data.remainingSeconds is number && data.remainingSeconds >= 0 && data.remainingSeconds <= 86400
+        && isOptionalBoundedMap(data, 'answers', 500)
+        && isOptionalBoundedMap(data, 'doubtfulAnswers', 500)
+        && isOptionalBoundedMap(data, 'essayCorrections', 200)
+        && isOptionalBoundedList(data, 'violations', 200)
+        && isOptionalNumber(data, 'lockCount')
+        && isOptionalBoundedList(data, 'unlockLog', 100)
+        && isOptionalNumber(data, 'score')
+        && isOptionalNumber(data, 'totalPoints')
+        && isOptionalNumber(data, 'gradePercentage')
+        && isOptionalBoundedList(data, 'aiSnapshots', 200)
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    function isValidBroadcastMessage(data) {
+      return data.keys().hasAll(['id', 'message', 'roomName', 'sentAt', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly([
+          'id', 'message', 'roomName', 'senderName', 'senderRole', 'targetClass', 'sentAt',
+          'authorizedEmails', 'updatedAt', 'updatedBy'
+        ])
+        && isValidId(data.id)
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
+        && data.roomName is string && data.roomName.size() >= 1 && data.roomName.size() <= 120
+        && isOptionalString(data, 'senderName', 150)
+        && (!('senderRole' in data) || data.senderRole in ['admin', 'guru', 'pengawas', 'panitia', 'siswa'])
+        && isOptionalString(data, 'targetClass', 80)
+        && data.sentAt is number && data.sentAt >= 0
+        && isOptionalAuthorizedEmails(data)
+        && isValidOwnerStamp(data);
+    }
+
+    // ==========================================
+    // Collection Match Rules
+    // ==========================================
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(uid) && isAdmin() && isValidAdminUser(incoming()) && incoming().createdAt == request.time;
+      allow update: if isValidId(uid) && isAdmin() && isValidAdminUser(incoming()) && incoming().uid == existing().uid && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role']);
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    match /staff_access/{accessId} {
+      allow get: if isValidId(accessId) && (isAdmin() || (isVerifiedUser() && existing().email == emailLower()));
+      allow list: if isVerifiedUser() && (
+        request.auth.token.email == 'smpnegeri2situraja@gmail.com'
+        || resource.data.email == emailLower()
+      );
+      allow create: if isAdmin() && isValidId(accessId) && isValidStaffAccess(incoming());
+      allow update: if isAdmin()
+        && isValidId(accessId)
+        && isValidStaffAccess(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role', 'roles', 'staffId', 'name', 'status', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(accessId) && isAdmin();
+    }
+
+    match /test/connection {
+      allow get: if true;
+      allow create: if isVerifiedUser() && isValidConnectionCheck(incoming());
+      allow update: if isVerifiedUser() && isValidConnectionCheck(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'updatedBy']);
+    }
+
+    match /cbt_configs/{configId} {
+      allow get: if isValidId(configId) && (
+        isAdmin() || (
+          isVerifiedUser() && (
+            existing().updatedBy == request.auth.uid
+            || (existing().configType in ['system', 'schoolProfile'] && hasAuthorizedEmailInResource())
+          )
+        )
+      );
+      allow list: if isVerifiedUser() && (
+        request.auth.token.email == 'smpnegeri2situraja@gmail.com'
+        || resource.data.updatedBy == request.auth.uid
+        || (resource.data.configType in ['system', 'schoolProfile'] && hasAuthorizedEmailInResource())
+      );
+      allow create: if isAdmin() && isValidId(configId) && isValidCbtConfig(incoming());
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && isValidCbtConfig(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['configType', 'payload', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(configId) && isAdmin();
+    }
+
+    match /rooms/{roomId} {
+      allow get: if isValidId(roomId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if (isAdmin() || isPanitiaStaff()) && isValidId(roomId) && isValidExamRoom(incoming());
+      allow update: if (isAdmin() || isPanitiaStaff())
+        && isValidId(roomId)
+        && isValidExamRoom(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'capacity', 'computerCount', 'serverHost', 'proctorName', 'sessionCount', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(roomId) && (isAdmin() || isPanitiaStaff());
+    }
+
+    match /classes/{classId} {
+      allow get: if isValidId(classId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if isAdmin() && isValidId(classId) && isValidClassRoomGroup(incoming());
+      allow update: if isAdmin()
+        && isValidId(classId)
+        && isValidClassRoomGroup(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'gradeLevel', 'homeroomTeacher', 'roomName', 'capacity', 'academicYear', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(classId) && isAdmin();
+    }
+
+    match /subjects/{subjectId} {
+      allow get: if isValidId(subjectId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if (isAdmin() || isPanitiaStaff()) && isValidId(subjectId) && isValidSubject(incoming());
+      allow update: if (isAdmin() || isPanitiaStaff())
+        && isValidId(subjectId)
+        && isValidSubject(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'category', 'kkm', 'gradeLevel', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(subjectId) && (isAdmin() || isPanitiaStaff());
+    }
+
+    match /teachers/{teacherId} {
+      allow get: if isValidId(teacherId) && (
+        isAdmin() || (
+          isVerifiedUser() && (
+            existing().updatedBy == request.auth.uid
+            || ('email' in existing() && existing().email is string && existing().email.lower() == emailLower())
+          )
+        )
+      );
+      allow list: if canListStaffSelfOrAdmin();
+      allow create: if isAdmin() && isValidId(teacherId) && isValidTeacher(incoming());
+      allow update: if isAdmin()
+        && isValidId(teacherId)
+        && isValidTeacher(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['nip', 'name', 'subject', 'teachingAssignments', 'email', 'phone', 'status', 'isPanitia', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(teacherId) && isAdmin();
+    }
+
+    match /proctors/{proctorId} {
+      allow get: if isValidId(proctorId) && (
+        isAdmin() || isPanitiaStaff() || (
+          isVerifiedUser() && (
+            existing().updatedBy == request.auth.uid
+            || hasAuthorizedEmailInResource()
+            || ('email' in existing() && existing().email is string && existing().email.lower() == emailLower())
+          )
+        )
+      );
+      allow list: if isVerifiedUser() && (
+        request.auth.token.email == 'smpnegeri2situraja@gmail.com'
+        || resource.data.updatedBy == request.auth.uid
+        || hasAuthorizedEmailInResource()
+        || ('email' in resource.data && resource.data.email == emailLower())
+      );
+      allow create: if (isAdmin() || isPanitiaStaff()) && isValidId(proctorId) && isValidProctor(incoming());
+      allow update: if (isAdmin() || isPanitiaStaff())
+        && isValidId(proctorId)
+        && isValidProctor(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'roomName', 'code', 'nip', 'email', 'pin', 'phone', 'status', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(proctorId) && (isAdmin() || isPanitiaStaff());
+    }
+
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if (isAdmin() || isPanitiaStaff()) && isValidId(studentId) && isValidStudent(incoming());
+      allow update: if (isAdmin() || isPanitiaStaff())
+        && isValidId(studentId)
+        && isValidStudent(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['nisn', 'noPeserta', 'name', 'classRoom', 'roomName', 'sessionShift', 'gender', 'photoUrl', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(studentId) && (isAdmin() || isPanitiaStaff());
+    }
+
+    match /questions/{questionId} {
+      allow get: if isValidId(questionId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if isTeacherStaff() && isValidId(questionId) && isValidQuestion(incoming());
+      allow update: if isTeacherStaff()
+        && isValidId(questionId)
+        && isValidQuestion(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['subjectId', 'type', 'questionText', 'topic', 'level', 'targetClasses', 'gradeLevel', 'imageUrl', 'audioUrl', 'videoUrl', 'formulaLatex', 'options', 'correctAnswer', 'matchingPairs', 'trueFalseItems', 'rubric', 'explanation', 'points', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(questionId) && (isAdmin() || (isTeacherStaff() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+    }
+
+    match /schedules/{scheduleId} {
+      allow get: if isValidId(scheduleId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if isTeacherStaff() && isValidId(scheduleId) && isValidExamSchedule(incoming());
+      allow update: if isTeacherStaff()
+        && isValidId(scheduleId)
+        && isValidExamSchedule(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subjectId', 'subjectName', 'teacherId', 'teacherName', 'gradeLevel', 'targetClasses', 'sessionShift', 'token', 'date', 'startTime', 'endDate', 'endTime', 'autoScheduleMode', 'durationMinutes', 'lateToleranceMinutes', 'finishLockMinutesBeforeEnd', 'questionIds', 'status', 'kkm', 'shuffleQuestions', 'shuffleOptions', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(scheduleId) && (isAdmin() || isPanitiaStaff());
+    }
+
+    match /sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if (isAdmin() || isProctorStaff()) && isValidId(sessionId) && isValidStudentExamSession(incoming());
+      allow update: if isValidId(sessionId)
+        && isValidStudentExamSession(incoming())
+        && incoming().id == existing().id
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['scheduleId', 'studentId', 'studentNisn', 'studentName', 'studentClass', 'roomName', 'sessionShift', 'status', 'startedAt', 'finishedAt', 'remainingSeconds', 'answers', 'doubtfulAnswers', 'essayCorrections', 'violations', 'lockCount', 'unlockLog', 'score', 'totalPoints', 'gradePercentage', 'aiSnapshots', 'authorizedEmails', 'updatedAt', 'updatedBy']))
+          || (isTeacherStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['essayCorrections', 'score', 'totalPoints', 'gradePercentage', 'authorizedEmails', 'updatedAt', 'updatedBy']))
+          || (isProctorStaff() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'unlockLog', 'lockCount', 'violations', 'authorizedEmails', 'updatedAt', 'updatedBy']))
+        );
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
+    match /broadcasts/{broadcastId} {
+      allow get: if isValidId(broadcastId) && (isAdmin() || (isVerifiedUser() && (existing().updatedBy == request.auth.uid || hasAuthorizedEmailInResource())));
+      allow list: if canListSharedResource();
+      allow create: if isProctorStaff() && isValidId(broadcastId) && isValidBroadcastMessage(incoming());
+      allow update: if isProctorStaff()
+        && isValidId(broadcastId)
+        && isValidBroadcastMessage(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['message', 'roomName', 'senderName', 'senderRole', 'targetClass', 'sentAt', 'authorizedEmails', 'updatedAt', 'updatedBy']);
+      allow delete: if isValidId(broadcastId) && isAdmin();
+    }
+  }
+}

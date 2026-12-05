@@ -1,0 +1,9 @@
+{
+  "name": "CBT SmartGuard - Sistem Ujian Online",
+  "description": "Aplikasi ujian online CBT dengan penguncian layar, deteksi kecurangan real-time, sinkronisasi waktu server, AI proctoring ringan, manajemen 500+ siswa, dan rekap nilai.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,175 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    background-color: #f8fafc;
+    color: #0f172a;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.cbt-rich-content p {
+  margin-bottom: 0.35em;
+}
+.cbt-rich-content p:last-child {
+  margin-bottom: 0;
+}
+.cbt-rich-content ul {
+  list-style-type: disc;
+  padding-left: 1.45em;
+  margin: 0.35em 0;
+}
+.cbt-rich-content ol {
+  list-style-type: decimal;
+  padding-left: 1.45em;
+  margin: 0.35em 0;
+}
+.cbt-rich-content li {
+  margin: 0.15em 0;
+}
+.cbt-rich-content blockquote {
+  border-left: 3px solid #6366f1;
+  background-color: #eef2ff;
+  padding: 0.5rem 0.75rem;
+  margin: 0.45em 0;
+  border-radius: 0.5rem;
+  color: #1e293b;
+}
+.cbt-rich-content sub {
+  font-size: 0.75em;
+  vertical-align: sub;
+}
+.cbt-rich-content sup {
+  font-size: 0.75em;
+  vertical-align: super;
+}
+.cbt-rich-content .cbt-math-rendered-inline {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 0 0.12em;
+}
+.cbt-rich-content .cbt-math-rendered-block {
+  display: block;
+  margin: 0.5em auto;
+  padding: 0.5rem 0.75rem;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.75rem;
+  overflow-x: auto;
+  text-align: center;
+}
+.cbt-editor-surface:empty::before {
+  content: attr(data-placeholder);
+  color: #94a3b8;
+  pointer-events: none;
+}
+.cbt-editor-surface .cbt-math-node {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  margin: 1px 3px;
+  border-radius: 7px;
+  background-color: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #1e1b4b;
+  vertical-align: middle;
+  cursor: pointer;
+  user-select: none;
+  line-height: 1.25;
+}
+.cbt-editor-surface .cbt-math-node[data-display="block"] {
+  display: flex;
+  justify-content: center;
+  width: fit-content;
+  margin: 6px auto;
+  padding: 6px 12px;
+}
+
+@media print {
+  /* Hide non-printable elements */
+  .no-print,
+  nav,
+  header,
+  footer,
+  aside,
+  button,
+  .print-hidden,
+  .print\:hidden {
+    display: none !important;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .print-area {
+    visibility: visible !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .print-cards-sheet {
+    display: block !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .print-card-page {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    column-gap: 4.5mm !important;
+    row-gap: 4.5mm !important;
+    align-content: start !important;
+    width: 100% !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: page !important;
+    page-break-after: always !important;
+    box-sizing: border-box !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .print-card-page.print-card-page-8 {
+    column-gap: 4mm !important;
+    row-gap: 3mm !important;
+  }
+
+  .print-card-page:last-child {
+    break-after: auto !important;
+    page-break-after: auto !important;
+  }
+
+  .print-card-item {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    -webkit-column-break-inside: avoid !important;
+    box-sizing: border-box !important;
+    overflow: hidden !important;
+  }
+
+  @page {
+    size: A4 portrait;
+    margin: 8mm;
+  }
+}

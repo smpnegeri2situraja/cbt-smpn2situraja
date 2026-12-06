@@ -3,8 +3,11 @@ import type { Session as SupabaseSession } from '@supabase/supabase-js';
 import { SystemConfig } from '../types/cbt.ts';
 import { loginUser, loginStaffWithGoogle, LoginResponse } from '../utils/api.ts';
 import {
+  consumeSupabaseOAuthUrlError,
   formatSupabaseAuthError,
   getCurrentSupabaseSession,
+  getSupabaseAuthProvidersStatus,
+  getSupabaseDomainDiagnostics,
   isSupabaseUserEmailVerified,
   signInWithSupabaseGoogle,
   signOutSupabase,
@@ -116,6 +119,7 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [googleProviderEnabled, setGoogleProviderEnabled] = useState<boolean | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
 
   const meta = ROLE_META[selectedRole];
@@ -277,6 +281,18 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
 
   useEffect(() => {
     let active = true;
+    const urlError = consumeSupabaseOAuthUrlError();
+    if (urlError) {
+      setErrorMsg(urlError);
+    }
+    getSupabaseAuthProvidersStatus()
+      .then(status => {
+        if (active && status.checked) {
+          setGoogleProviderEnabled(status.googleEnabled);
+        }
+      })
+      .catch(() => {});
+
     const consumePendingOAuth = async (sbSession: SupabaseSession | null) => {
       if (!active || !sbSession) return;
       let pendingRole: LoginTabRole | undefined;
@@ -588,9 +604,24 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
                   </>
                 )}
               </button>
-              <p className="text-[11px] text-slate-500 text-center leading-relaxed">
-                Login dengan Google langsung mengaktifkan sinkronisasi database 2-arah ke Supabase PostgreSQL sesuai email terdaftar.
-              </p>
+              {googleProviderEnabled === false ? (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900 leading-relaxed text-center">
+                  Login Google di Supabase belum diaktifkan (<b>Authentication → Providers → Google</b>). Silakan gunakan form identitas &amp; kata sandi di atas, atau{' '}
+                  <a
+                    href={getSupabaseDomainDiagnostics().supabaseDashboardProvidersUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-semibold underline text-amber-950"
+                  >
+                    aktifkan Google OAuth ↗
+                  </a>
+                  .
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500 text-center leading-relaxed">
+                  Login dengan Google langsung mengaktifkan sinkronisasi database 2-arah ke Supabase PostgreSQL sesuai email terdaftar.
+                </p>
+              )}
             </form>
 
             {/* Student Portal Redirect Note */}

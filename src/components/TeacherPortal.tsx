@@ -76,7 +76,7 @@ import {
   Cloud,
   CloudOff,
 } from 'lucide-react';
-import { signInWithSupabaseGoogle } from '../supabase.ts';
+import { formatSupabaseAuthError, signInWithSupabaseGoogle } from '../supabase.ts';
 import {
   CloudSyncStatusSnapshot,
   forceFlushCloudSync,
@@ -1173,7 +1173,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
         await forceFlushCloudSync();
       }
     } catch (err: any) {
-      setCloudConnectError(err?.message || 'Gagal menghubungkan akun Google Supabase.');
+      setCloudConnectError(formatSupabaseAuthError(err, 'Gagal menghubungkan akun Google Supabase.'));
     } finally {
       setCloudConnecting(false);
     }

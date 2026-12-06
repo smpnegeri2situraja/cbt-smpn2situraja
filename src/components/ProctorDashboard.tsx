@@ -19,7 +19,7 @@ import {
   subscribeRealtimeStream,
   activateScheduleByProctor,
 } from '../utils/api.ts';
-import { signInWithSupabaseGoogle } from '../supabase.ts';
+import { formatSupabaseAuthError, signInWithSupabaseGoogle } from '../supabase.ts';
 import {
   CloudSyncStatusSnapshot,
   forceFlushCloudSync,
@@ -164,7 +164,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
         await forceFlushCloudSync();
       }
     } catch (err: any) {
-      setCloudConnectError(err?.message || 'Gagal menghubungkan akun Google Supabase.');
+      setCloudConnectError(formatSupabaseAuthError(err, 'Gagal menghubungkan akun Google Supabase.'));
     } finally {
       setCloudConnecting(false);
     }

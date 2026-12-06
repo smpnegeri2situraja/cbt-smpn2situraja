@@ -2,7 +2,11 @@ import React, { useState, useEffect } from 'react';
 import { SystemConfig } from '../types/cbt.ts';
 import { StaffRole } from './StaffLoginPage.tsx';
 import { fetchServerTime } from '../utils/api.ts';
-import { signInWithSupabaseGoogle } from '../supabase.ts';
+import {
+  formatSupabaseAuthError,
+  getSupabaseDomainDiagnostics,
+  signInWithSupabaseGoogle,
+} from '../supabase.ts';
 import {
   CloudSyncStatusSnapshot,
   getCloudSyncSnapshot,
@@ -59,6 +63,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const [cloudStatus, setCloudStatus] = useState<CloudSyncStatusSnapshot>(() => getCloudSyncSnapshot());
   const [connectingCloud, setConnectingCloud] = useState(false);
+  const [cloudErrorBanner, setCloudErrorBanner] = useState<string | null>(null);
 
   useEffect(() => {
     const unsubscribe = subscribeCloudSyncState(setCloudStatus);
@@ -147,11 +152,12 @@ export const Navbar: React.FC<NavbarProps> = ({
                 disabled={connectingCloud}
                 onClick={async () => {
                   setConnectingCloud(true);
+                  setCloudErrorBanner(null);
                   try {
                     await signInWithSupabaseGoogle();
                     await refreshCloudConnectionAndListeners();
-                  } catch {
-                    // Notice shown inside workspace banner
+                  } catch (err) {
+                    setCloudErrorBanner(formatSupabaseAuthError(err));
                   } finally {
                     setConnectingCloud(false);
                   }
@@ -311,6 +317,34 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
       </div>
+
+      {cloudErrorBanner && (
+        <div className="bg-amber-50 border-t border-amber-200 px-4 py-2 text-xs text-amber-950">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium leading-snug">{cloudErrorBanner}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {cloudErrorBanner.toLowerCase().includes('google oauth') && (
+                <a
+                  href={getSupabaseDomainDiagnostics().supabaseDashboardProvidersUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-2.5 py-1 rounded-lg bg-amber-200/70 hover:bg-amber-200 text-amber-950 font-semibold text-[11px]"
+                >
+                  Buka Providers ↗
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => setCloudErrorBanner(null)}
+                className="px-2 py-0.5 rounded-lg hover:bg-amber-200/60 text-amber-800 font-semibold cursor-pointer"
+                aria-label="Tutup pemberitahuan"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Link Khusus Portal Siswa (Fullscreen) */}
       {studentLinkModalOpen && (

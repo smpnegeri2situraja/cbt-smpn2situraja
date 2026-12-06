@@ -87,9 +87,12 @@ import {
 import type { User as SupabaseUser } from '@supabase/supabase-js';
 import {
   supabaseConfigMeta,
+  consumeSupabaseOAuthUrlError,
   formatSupabaseAuthError,
+  getSupabaseAuthProvidersStatus,
   getSupabaseDomainDiagnostics,
   signInWithSupabaseGoogle,
+  signInWithSupabasePassword,
   signOutSupabase,
   subscribeSupabaseAuth,
   SUPABASE_TABLES,
@@ -321,6 +324,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [supabaseUser, setSupabaseUser] = useState<SupabaseUser | null>(null);
   const [supabaseAuthLoading, setSupabaseAuthLoading] = useState(false);
   const [supabaseAuthError, setSupabaseAuthError] = useState<string | null>(null);
+  const [googleProviderEnabled, setGoogleProviderEnabled] = useState<boolean | null>(null);
+  const [showSupabaseEmailLogin, setShowSupabaseEmailLogin] = useState(false);
+  const [supabaseEmailAuthInput, setSupabaseEmailAuthInput] = useState('');
+  const [supabasePasswordAuthInput, setSupabasePasswordAuthInput] = useState('');
   const [supabaseSyncLoading, setSupabaseSyncLoading] = useState(false);
   const [supabaseSyncProgress, setSupabaseSyncProgress] = useState<SupabaseSyncProgress | null>(null);
   const [supabaseSyncResult, setSupabaseSyncResult] = useState<SupabaseSyncResult | null>(null);
@@ -771,6 +778,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setAdminEmailInput(acc.email || '');
         })
         .catch(() => {});
+      const oauthErr = consumeSupabaseOAuthUrlError();
+      if (oauthErr) {
+        setSupabaseAuthError(oauthErr);
+      }
+      getSupabaseAuthProvidersStatus()
+        .then(status => {
+          if (status.checked) {
+            setGoogleProviderEnabled(status.googleEnabled);
+          }
+        })
+        .catch(() => {});
     }
     const unsubscribeAuth = subscribeSupabaseAuth(user => {
       setSupabaseUser(user);
@@ -1159,7 +1177,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await signInWithSupabaseGoogle('admin');
       void refreshCloudConnectionAndListeners();
     } catch (err: any) {
-      setSupabaseAuthError(formatSupabaseErrorMsg(err, 'Gagal login Google Admin Supabase'));
+      const formatted = formatSupabaseErrorMsg(err, 'Gagal login Google Admin Supabase');
+      setSupabaseAuthError(formatted);
+      if (formatted.toLowerCase().includes('provider') || formatted.toLowerCase().includes('google oauth')) {
+        setGoogleProviderEnabled(false);
+        setShowSupabaseEmailLogin(true);
+      }
+    } finally {
+      setSupabaseAuthLoading(false);
+    }
+  };
+
+  const handleSupabasePasswordSignIn = async (e?: React.SyntheticEvent) => {
+    e?.preventDefault();
+    if (!supabaseEmailAuthInput.trim() || !supabasePasswordAuthInput) {
+      setSupabaseAuthError('Email dan kata sandi akun Supabase wajib diisi.');
+      return;
+    }
+    setSupabaseAuthLoading(true);
+    setSupabaseAuthError(null);
+    setSupabaseActionError(null);
+    try {
+      await signInWithSupabasePassword(supabaseEmailAuthInput.trim(), supabasePasswordAuthInput);
+      setSupabasePasswordAuthInput('');
+      setShowSupabaseEmailLogin(false);
+      void refreshCloudConnectionAndListeners();
+    } catch (err: any) {
+      setSupabaseAuthError(formatSupabaseErrorMsg(err, 'Gagal masuk dengan email & sandi Supabase'));
     } finally {
       setSupabaseAuthLoading(false);
     }
@@ -8016,6 +8060,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                               <a
+                                href={diag.supabaseDashboardProvidersUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="px-2.5 py-1.5 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-950 font-semibold text-[10px] border border-blue-300 transition"
+                              >
+                                Providers (Google) ↗
+                              </a>
+                              <a
                                 href={diag.supabaseDashboardAuthUrl}
                                 target="_blank"
                                 rel="noreferrer"
@@ -8038,53 +8090,130 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
 
                     {/* Google / Supabase Admin Auth */}
-                    <div className="p-3.5 bg-white border-2 border-slate-200 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="font-bold text-slate-900 flex items-center space-x-1.5">
-                          <ShieldCheck className="w-4 h-4 text-purple-600" />
-                          <span>Otentikasi Supabase Auth Admin</span>
+                    <div className="p-3.5 bg-white border-2 border-slate-200 rounded-xl space-y-3">
+                      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
+                            <ShieldCheck className="w-4 h-4 text-purple-600" />
+                            <span>Otentikasi Supabase Auth Admin</span>
+                            {googleProviderEnabled === false && (
+                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-200">
+                                Google Provider Nonaktif
+                              </span>
+                            )}
+                          </div>
+                          {supabaseUser ? (
+                            <p className="text-[11px] text-emerald-800 font-medium">
+                              Terautentikasi sebagai <b>{supabaseUser.email}</b>{' '}
+                              <span className="font-mono text-[10px] text-slate-500">
+                                (ID: {supabaseUser.id.slice(0, 10)}...)
+                              </span>
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-slate-600">
+                              Masuk dengan akun Admin (misal: <b>smpnegeri2situraja@gmail.com</b>) melalui Supabase Auth untuk sinkronisasi Realtime browser.
+                            </p>
+                          )}
                         </div>
-                        {supabaseUser ? (
-                          <p className="text-[11px] text-emerald-800 font-medium">
-                            Terautentikasi sebagai <b>{supabaseUser.email}</b>{' '}
-                            <span className="font-mono text-[10px] text-slate-500">
-                              (ID: {supabaseUser.id.slice(0, 10)}...)
-                            </span>
-                          </p>
-                        ) : (
-                          <p className="text-[11px] text-slate-600">
-                            Masuk dengan akun Google admin (misal: <b>smpnegeri2situraja@gmail.com</b>) melalui Supabase Auth untuk sinkronisasi Realtime browser.
-                          </p>
-                        )}
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {supabaseUser ? (
+                            <button
+                              type="button"
+                              onClick={handleSupabaseSignOut}
+                              disabled={supabaseAuthLoading}
+                              className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-bold text-xs transition cursor-pointer disabled:opacity-50"
+                            >
+                              {supabaseAuthLoading ? 'Memproses...' : 'Keluar Akun Supabase'}
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={handleSupabaseGoogleSignIn}
+                                disabled={supabaseAuthLoading}
+                                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <KeyRound className="w-3.5 h-3.5" />
+                                <span>{supabaseAuthLoading ? 'Menghubungkan...' : 'Masuk Google (Supabase Auth)'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setShowSupabaseEmailLogin(prev => !prev)}
+                                className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-semibold text-xs transition cursor-pointer"
+                              >
+                                {showSupabaseEmailLogin ? 'Tutup Form Email' : 'Masuk Email & Sandi'}
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="flex items-center space-x-2 shrink-0">
-                        {supabaseUser ? (
-                          <button
-                            type="button"
-                            onClick={handleSupabaseSignOut}
-                            disabled={supabaseAuthLoading}
-                            className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-bold text-xs transition cursor-pointer disabled:opacity-50"
-                          >
-                            {supabaseAuthLoading ? 'Memproses...' : 'Keluar Akun Supabase'}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={handleSupabaseGoogleSignIn}
-                            disabled={supabaseAuthLoading}
-                            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
-                          >
-                            <KeyRound className="w-3.5 h-3.5" />
-                            <span>{supabaseAuthLoading ? 'Menghubungkan...' : 'Masuk Google (Supabase Auth)'}</span>
-                          </button>
-                        )}
-                      </div>
+                      {!supabaseUser && (showSupabaseEmailLogin || googleProviderEnabled === false) && (
+                        <div className="pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                          <div className="sm:col-span-5">
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                              Email Akun Supabase Auth
+                            </label>
+                            <input
+                              type="email"
+                              value={supabaseEmailAuthInput}
+                              onChange={e => setSupabaseEmailAuthInput(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSupabasePasswordSignIn();
+                                }
+                              }}
+                              placeholder="smpnegeri2situraja@gmail.com"
+                              className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs bg-slate-50 focus:bg-white focus:border-blue-600 focus:outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-4">
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                              Kata Sandi Supabase Auth
+                            </label>
+                            <input
+                              type="password"
+                              value={supabasePasswordAuthInput}
+                              onChange={e => setSupabasePasswordAuthInput(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSupabasePasswordSignIn();
+                                }
+                              }}
+                              placeholder="Kata sandi user Supabase"
+                              className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs bg-slate-50 focus:bg-white focus:border-blue-600 focus:outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-3">
+                            <button
+                              type="button"
+                              onClick={() => void handleSupabasePasswordSignIn()}
+                              disabled={supabaseAuthLoading}
+                              className="w-full px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white font-semibold text-xs transition cursor-pointer disabled:opacity-50"
+                            >
+                              {supabaseAuthLoading ? 'Memproses...' : 'Login Email Supabase'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {supabaseAuthError && (
-                      <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-[11px] font-semibold">
-                        {supabaseAuthError}
+                      <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-[11px] font-semibold flex flex-wrap items-center justify-between gap-2">
+                        <span>{supabaseAuthError}</span>
+                        {supabaseAuthError.toLowerCase().includes('google oauth') && (
+                          <a
+                            href={getSupabaseDomainDiagnostics().supabaseDashboardProvidersUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-900 font-bold text-[10px] shrink-0"
+                          >
+                            Aktifkan Google Provider ↗
+                          </a>
+                        )}
                       </div>
                     )}
 

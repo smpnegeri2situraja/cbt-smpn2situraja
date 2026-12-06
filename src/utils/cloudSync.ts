@@ -1,4 +1,9 @@
-import { auth, subscribeFirebaseAuth } from '../firebase.ts';
+import {
+  getCachedSupabaseUser,
+  isSupabaseConfigured,
+  isSupabaseUserEmailVerified,
+  subscribeSupabaseAuth,
+} from '../supabase.ts';
 import { StudentExamSession } from '../types/cbt.ts';
 import {
   applySnapshotToCloudMirror,
@@ -16,19 +21,20 @@ import {
 } from './httpSafe.ts';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
-  checkFirestoreSeedExists,
-  deleteDocsFromFirestore,
-  FirestoreCollectionName,
-  patchSessionInFirestore,
-  pullAllCbtDataFromFirestore,
-  resolveCurrentFirebaseStaffAccess,
-  ResolvedFirebaseStaffAccess,
-  saveConfigToFirestore,
-  subscribeFirestoreCollections,
-  syncAllCbtDataToFirestore,
-  syncStaffAccessDirectoryToFirestore,
-  upsertDocsToFirestore,
-} from './firebaseDb.ts';
+  checkSupabaseSeedExists,
+  deleteDocsFromSupabase,
+  invalidateCachedStaffAccess,
+  patchSessionInSupabase,
+  pullAllCbtDataFromSupabase,
+  resolveCurrentSupabaseStaffAccess,
+  ResolvedSupabaseStaffAccess,
+  saveConfigToSupabase,
+  subscribeSupabaseCollections,
+  SupabaseCollectionName,
+  syncAllCbtDataToSupabase,
+  syncStaffAccessDirectoryToSupabase,
+  upsertDocsToSupabase,
+} from './supabaseDb.ts';
 
 export type SyncScope =
   | 'config'
@@ -54,9 +60,9 @@ export interface SessionPatchQueueItem {
 
 export interface CloudMutationInput {
   scopes?: SyncScope[];
-  upserts?: { collection: FirestoreCollectionName; record: any }[];
+  upserts?: { collection: SupabaseCollectionName; record: any }[];
   sessionPatches?: SessionPatchQueueItem[];
-  deletes?: { collection: FirestoreCollectionName; id: string }[];
+  deletes?: { collection: SupabaseCollectionName; id: string }[];
   immediate?: boolean;
 }
 
@@ -69,8 +75,9 @@ export interface CloudCommitResult {
 export interface CloudSyncStatusSnapshot {
   online: boolean;
   engine: string;
-  firebaseAuthenticated: boolean;
-  firebaseEmail: string | null;
+  supabaseConfigured: boolean;
+  supabaseAuthenticated: boolean;
+  supabaseEmail: string | null;
   staffAuthorized: boolean;
   staffRoles: ('admin' | 'guru' | 'pengawas' | 'panitia')[];
   autoSyncEnabled: boolean;
@@ -83,9 +90,9 @@ export interface CloudSyncStatusSnapshot {
 
 interface PendingCloudQueue {
   dirtyScopes: SyncScope[];
-  upserts: { collection: FirestoreCollectionName; record: any }[];
+  upserts: { collection: SupabaseCollectionName; record: any }[];
   sessionPatches: SessionPatchQueueItem[];
-  deletes: { collection: FirestoreCollectionName; id: string }[];
+  deletes: { collection: SupabaseCollectionName; id: string }[];
   lastSyncedAt?: string;
   lastError?: string | null;
 }
@@ -93,10 +100,10 @@ interface PendingCloudQueue {
 const QUEUE_STORAGE_KEY = 'cbt_pending_cloud_sync_v1';
 const AUTO_SYNC_PREF_KEY = 'cbt_auto_cloud_sync_enabled';
 const ECHO_COOLDOWN_MS = 3500;
-const SERVER_REVISION_POLL_MS = 6500;
+const SERVER_REVISION_POLL_MS = 10_000;
 
 let started = false;
-let currentEngine = 'firebase_firestore';
+let currentEngine = 'supabase_postgres';
 let isSyncing = false;
 let isRestoringOrSeeding = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -106,7 +113,7 @@ let lastObservedServerRevision = 0;
 let unsubscribeAuth: (() => void) | null = null;
 let unsubscribeSnapshots: (() => void) | null = null;
 let seedCheckedForUid: string | null = null;
-let currentStaffAccess: ResolvedFirebaseStaffAccess = {
+let currentStaffAccess: ResolvedSupabaseStaffAccess = {
   authenticated: false,
   email: null,
   isBootstrappedAdmin: false,
@@ -117,9 +124,9 @@ let currentStaffAccess: ResolvedFirebaseStaffAccess = {
   roles: [],
 };
 
-const lastPushTimestampByCol = new Map<FirestoreCollectionName, number>();
+const lastPushTimestampByCol = new Map<SupabaseCollectionName, number>();
 const pendingInboundCollections = new Map<
-  FirestoreCollectionName,
+  SupabaseCollectionName,
   { docs: any[]; isInitial: boolean }
 >();
 const statusSubscribers = new Set<(snap: CloudSyncStatusSnapshot) => void>();
@@ -160,11 +167,11 @@ function saveQueue(q: PendingCloudQueue): void {
   try {
     window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(q));
   } catch (err) {
-    console.warn('Gagal menyimpan antrean sinkronisasi cloud:', err);
+    console.warn('Gagal menyimpan antrean sinkronisasi Supabase:', err);
   }
 }
 
-function getRecordDocId(col: FirestoreCollectionName, record: any): string | null {
+function getRecordDocId(col: SupabaseCollectionName, record: any): string | null {
   if (!record || typeof record !== 'object') return null;
   if (col === 'cbt_configs') {
     return String(record.id || record.configType || '').trim() || null;
@@ -181,24 +188,25 @@ function isOnline(): boolean {
   return navigator.onLine !== false;
 }
 
-function isVerifiedFirebaseAuth(): boolean {
-  const user = auth.currentUser;
-  return Boolean(user && user.emailVerified);
+function isVerifiedSupabaseAuth(): boolean {
+  const user = getCachedSupabaseUser();
+  return isSupabaseUserEmailVerified(user);
 }
 
 function hasAnyStaffPrivilege(): boolean {
   if (currentStaffAccess.isAdmin || currentStaffAccess.isPanitia || currentStaffAccess.isTeacher || currentStaffAccess.isProctor) {
     return true;
   }
-  return auth.currentUser?.email?.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL;
+  return getCachedSupabaseUser()?.email?.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL;
 }
 
 function canSyncNow(): boolean {
   return (
+    isSupabaseConfigured &&
     readAutoSyncPref() &&
-    currentEngine === 'firebase_firestore' &&
+    currentEngine === 'supabase_postgres' &&
     isOnline() &&
-    isVerifiedFirebaseAuth()
+    isVerifiedSupabaseAuth()
   );
 }
 
@@ -206,16 +214,16 @@ export function getCloudSyncSnapshot(): CloudSyncStatusSnapshot {
   const q = loadQueue();
   const online = isOnline();
   const autoSyncEnabled = readAutoSyncPref();
-  const firebaseAuthenticated = isVerifiedFirebaseAuth();
-  const staffAuthorized = firebaseAuthenticated && hasAnyStaffPrivilege();
+  const supabaseAuthenticated = isVerifiedSupabaseAuth();
+  const staffAuthorized = supabaseAuthenticated && hasAnyStaffPrivilege();
   const pendingCount = computePendingCount(q);
 
   let state: CloudSyncStatusSnapshot['state'] = 'idle';
-  if (!autoSyncEnabled || currentEngine !== 'firebase_firestore') {
+  if (!isSupabaseConfigured || !autoSyncEnabled || currentEngine !== 'supabase_postgres') {
     state = 'disabled';
   } else if (!online) {
     state = 'offline';
-  } else if (!firebaseAuthenticated) {
+  } else if (!supabaseAuthenticated) {
     state = 'awaiting_auth';
   } else if (!staffAuthorized && currentStaffAccess.authenticated) {
     state = 'unauthorized';
@@ -230,8 +238,9 @@ export function getCloudSyncSnapshot(): CloudSyncStatusSnapshot {
   return {
     online,
     engine: currentEngine,
-    firebaseAuthenticated,
-    firebaseEmail: auth.currentUser?.email ?? null,
+    supabaseConfigured: isSupabaseConfigured,
+    supabaseAuthenticated,
+    supabaseEmail: getCachedSupabaseUser()?.email ?? null,
     staffAuthorized,
     staffRoles: currentStaffAccess.roles,
     autoSyncEnabled,
@@ -249,7 +258,7 @@ function emitStatus(): void {
     try {
       cb(snap);
     } catch {
-      // Ignore listener errors
+      // Ignore listener error
     }
   });
 }
@@ -280,8 +289,8 @@ export function setAutoCloudSyncEnabled(enabled: boolean): void {
 }
 
 export function updateCloudSyncEngine(engine: string): void {
-  currentEngine = engine || 'firebase_firestore';
-  if (currentEngine === 'firebase_firestore') {
+  currentEngine = engine || 'supabase_postgres';
+  if (currentEngine === 'supabase_postgres') {
     void refreshCloudConnectionAndListeners();
     scheduleFlush(150);
   } else {
@@ -290,7 +299,7 @@ export function updateCloudSyncEngine(engine: string): void {
   emitStatus();
 }
 
-function scheduleFlush(delayMs = 700): void {
+function scheduleFlush(delayMs = 1500): void {
   if (typeof window === 'undefined') return;
   if (flushTimer) {
     clearTimeout(flushTimer);
@@ -374,7 +383,7 @@ export function notifyCloudMutation(input: CloudMutationInput): void {
   enqueueMutation(input);
 
   if (canSyncNow()) {
-    scheduleFlush(input.immediate ? 60 : 500);
+    scheduleFlush(input.immediate ? 400 : 1800);
   }
 }
 
@@ -393,7 +402,6 @@ export async function commitCloudMutationOnline(input: CloudMutationInput): Prom
     flushTimer = null;
   }
 
-  // Wait if another flush is running, up to a short window, then run a flush for the latest queue
   let waitCount = 0;
   while (isSyncing && waitCount < 25) {
     await new Promise(r => setTimeout(r, 120));
@@ -409,19 +417,19 @@ export async function commitCloudMutationOnline(input: CloudMutationInput): Prom
   };
 }
 
-function markPushed(col: FirestoreCollectionName): void {
+function markPushed(col: SupabaseCollectionName): void {
   lastPushTimestampByCol.set(col, Date.now());
 }
 
-function mapScopeToCollection(scope: SyncScope): FirestoreCollectionName {
+function mapScopeToCollection(scope: SyncScope): SupabaseCollectionName {
   if (scope === 'config' || scope === 'schoolProfile' || scope === 'dbConfig') {
     return 'cbt_configs';
   }
   return scope;
 }
 
-function canWriteCollectionToFirestore(
-  colName: FirestoreCollectionName,
+function canWriteCollectionToSupabase(
+  colName: SupabaseCollectionName,
   op: 'upsert' | 'delete' = 'upsert'
 ): boolean {
   if (currentStaffAccess.isAdmin) return true;
@@ -430,6 +438,7 @@ function canWriteCollectionToFirestore(
   if (op === 'delete') {
     if (
       colName === 'rooms' ||
+      colName === 'classes' ||
       colName === 'subjects' ||
       colName === 'proctors' ||
       colName === 'students' ||
@@ -445,6 +454,7 @@ function canWriteCollectionToFirestore(
 
   switch (colName) {
     case 'rooms':
+    case 'classes':
     case 'subjects':
     case 'proctors':
     case 'students':
@@ -476,7 +486,6 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
   emitStatus();
 
   try {
-    // Snapshot & clear queue atomically before async writes; restore untouched/new entries on failure
     const batchWork = loadQueue();
     const pendingScopes = new Set<SyncScope>(batchWork.dirtyScopes);
     const pendingUpserts = [...batchWork.upserts];
@@ -492,37 +501,36 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
       lastError: null,
     });
 
-    // 1. Process explicit deletes (only collections allowed by active staff role)
-    const deletesByCol = new Map<FirestoreCollectionName, string[]>();
+    // 1. Deletes
+    const deletesByCol = new Map<SupabaseCollectionName, string[]>();
     for (const del of pendingDeletes) {
-      if (!canWriteCollectionToFirestore(del.collection, 'delete')) continue;
+      if (!canWriteCollectionToSupabase(del.collection, 'delete')) continue;
       const list = deletesByCol.get(del.collection) || [];
       list.push(del.id);
       deletesByCol.set(del.collection, list);
     }
     for (const [colName, ids] of deletesByCol.entries()) {
       markPushed(colName);
-      await deleteDocsFromFirestore(colName, ids);
+      await deleteDocsFromSupabase(colName, ids);
       markPushed(colName);
     }
 
-    // 2. Process minimal session patches (Guru essay grading / Proctor unlock & realtime heartbeat)
-    if (canWriteCollectionToFirestore('sessions', 'upsert')) {
+    // 2. Targeted session patches
+    if (canWriteCollectionToSupabase('sessions', 'upsert')) {
       for (const sp of pendingSessionPatches) {
         markPushed('sessions');
-        await patchSessionInFirestore(sp.id, sp.patch, sp.fallbackRecord);
+        await patchSessionInSupabase(sp.id, sp.patch, sp.fallbackRecord);
         markPushed('sessions');
       }
     }
 
-    // 3. Process explicit single/small upserts allowed for current staff role
-    const upsertsByCol = new Map<FirestoreCollectionName, any[]>();
+    // 3. Explicit upserts
+    const upsertsByCol = new Map<SupabaseCollectionName, any[]>();
     for (const item of pendingUpserts) {
       if (item.collection === 'sessions' && !currentStaffAccess.isAdmin) {
-        // Non-admin roles update existing sessions safely via role-scoped patches instead of overwriting full doc
         if (currentStaffAccess.isProctor && item.record?.id) {
           markPushed('sessions');
-          await patchSessionInFirestore(
+          await patchSessionInSupabase(
             item.record.id,
             {
               status: item.record.status,
@@ -539,18 +547,17 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
         }
         continue;
       }
-      if (!canWriteCollectionToFirestore(item.collection, 'upsert')) continue;
+      if (!canWriteCollectionToSupabase(item.collection, 'upsert')) continue;
       const list = upsertsByCol.get(item.collection) || [];
       list.push(item.record);
       upsertsByCol.set(item.collection, list);
     }
     for (const [colName, records] of upsertsByCol.entries()) {
       markPushed(colName);
-      await upsertDocsToFirestore(colName, records);
+      await upsertDocsToSupabase(colName, records);
       markPushed(colName);
     }
 
-    // Refresh staff_access in Firestore automatically whenever admin changes teachers/proctors/staff_access
     if (
       currentStaffAccess.isAdmin &&
       (pendingScopes.has('staff_access') ||
@@ -562,16 +569,18 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
         deletesByCol.has('proctors'))
     ) {
       try {
-        await syncStaffAccessDirectoryToFirestore();
+        await syncStaffAccessDirectoryToSupabase();
       } catch (err) {
         console.warn('Gagal memperbarui direktori staff_access:', err);
       }
     }
 
-    // 4. Process full-collection scopes (e.g., bulk imports or background Express revisions)
-    const scopesWithoutStaffAccess = Array.from(pendingScopes).filter(s => s !== 'staff_access');
+    // 4. Bulk scope flushes
+    const scopesWithoutStaffAccess = Array.from(pendingScopes).filter(
+      s => s !== 'staff_access' && (s as string) !== 'local_passwords' && (s as string) !== 'admin_auth'
+    );
     if (pendingScopes.has('staff_access') && currentStaffAccess.isAdmin) {
-      await syncStaffAccessDirectoryToFirestore();
+      await syncStaffAccessDirectoryToSupabase();
     }
 
     if (scopesWithoutStaffAccess.length > 0) {
@@ -579,40 +588,39 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
         scopesWithoutStaffAccess.includes('config') ||
         scopesWithoutStaffAccess.includes('schoolProfile') ||
         scopesWithoutStaffAccess.includes('dbConfig');
-      const allowedNonAdminScopes = scopesWithoutStaffAccess.filter(s => {
+      const allowedScopes = scopesWithoutStaffAccess.filter(s => {
         if (s === 'config' || s === 'schoolProfile' || s === 'dbConfig') {
           return currentStaffAccess.isAdmin;
         }
-        return canWriteCollectionToFirestore(mapScopeToCollection(s), 'upsert');
+        return canWriteCollectionToSupabase(mapScopeToCollection(s), 'upsert');
       });
 
-      if (allowedNonAdminScopes.length > 0 || (currentStaffAccess.isAdmin && hasConfigScopes)) {
-        const data = await fetchScopedBackupDataForSync(allowedNonAdminScopes);
+      if (allowedScopes.length > 0 || (currentStaffAccess.isAdmin && hasConfigScopes)) {
+        const data = await fetchScopedBackupDataForSync(allowedScopes);
 
-        for (const scope of allowedNonAdminScopes) {
+        for (const scope of allowedScopes) {
           if (scope === 'config' && data.config) {
             markPushed('cbt_configs');
-            await saveConfigToFirestore('system', data.config);
+            await saveConfigToSupabase('system', data.config);
           } else if (scope === 'schoolProfile' && data.schoolProfile) {
             markPushed('cbt_configs');
-            await saveConfigToFirestore('schoolProfile', data.schoolProfile);
+            await saveConfigToSupabase('schoolProfile', data.schoolProfile);
           } else if (scope === 'dbConfig' && data.dbConfig) {
             markPushed('cbt_configs');
-            await saveConfigToFirestore('database', {
+            await saveConfigToSupabase('database', {
               ...data.dbConfig,
               password: '••••••••',
             });
           } else if (scope === 'sessions' && !currentStaffAccess.isAdmin) {
-            // Reconcile sessions safely using role-scoped patches rather than full overwrite
             const list = Array.isArray(data.sessions) ? (data.sessions as StudentExamSession[]) : [];
             const recentSessions = [...list]
               .sort((a, b) => (b.lastSyncedAt || b.startedAt || 0) - (a.lastSyncedAt || a.startedAt || 0))
-              .slice(0, 80);
+              .slice(0, 20);
             for (const s of recentSessions) {
               if (!s?.id) continue;
               markPushed('sessions');
               if (currentStaffAccess.isProctor) {
-                await patchSessionInFirestore(
+                await patchSessionInSupabase(
                   s.id,
                   {
                     status: s.status,
@@ -626,7 +634,7 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
                   s
                 );
               } else if (currentStaffAccess.isTeacher) {
-                await patchSessionInFirestore(s.id, {
+                await patchSessionInSupabase(s.id, {
                   essayCorrections: s.essayCorrections,
                   score: s.score,
                   totalPoints: s.totalPoints,
@@ -639,7 +647,7 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
             const list = data[scope];
             if (Array.isArray(list) && list.length > 0) {
               markPushed(colName);
-              await upsertDocsToFirestore(colName, list);
+              await upsertDocsToSupabase(colName, list);
             }
           }
         }
@@ -653,7 +661,7 @@ export async function flushCloudSyncQueue(): Promise<boolean> {
     emitStatus();
 
     if (computePendingCount(afterQ) > 0 && canSyncNow()) {
-      scheduleFlush(250);
+      scheduleFlush(1000);
     }
     return true;
   } catch (err: any) {
@@ -762,7 +770,6 @@ async function pushSyncMergeChunked(payload: {
 }): Promise<string[]> {
   const { data, replacedCollections, upsertCollections } = payload;
 
-  // Always update IndexedDB Cloud Mirror first so serverless clients immediately reflect full live DB
   applySnapshotToCloudMirror(data, {
     replacedCollections,
     upsertCollections,
@@ -837,7 +844,11 @@ export async function forceFlushCloudSync(): Promise<boolean> {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  return flushCloudSyncQueue();
+  const ok = await flushCloudSyncQueue();
+  if (canSyncNow()) {
+    void refreshCloudConnectionAndListeners();
+  }
+  return ok;
 }
 
 function scheduleInboundMerge(): void {
@@ -882,7 +893,6 @@ async function applyInboundSnapshotsToLocal(): Promise<void> {
       continue;
     }
 
-    // Merge self-filtered staff collections via id upsert without wiping existing local accounts
     const isRestrictedStaffCol =
       (colName === 'teachers' || (colName === 'proctors' && !currentStaffAccess.isAdmin && !currentStaffAccess.isPanitia)) &&
       !currentStaffAccess.isBootstrappedAdmin;
@@ -937,7 +947,7 @@ async function applyInboundSnapshotsToLocal(): Promise<void> {
       })
     );
   } catch (err) {
-    console.warn('Gagal menerapkan pembaruan realtime cloud ke cache lokal:', err);
+    console.warn('Gagal menerapkan pembaruan realtime Supabase ke cache lokal:', err);
   }
 }
 
@@ -972,39 +982,79 @@ function startServerRevisionPoller(): void {
     if (!canSyncNow() || !hasAnyStaffPrivilege() || isSyncing || isRestoringOrSeeding) return;
     void (async () => {
       try {
-        const res = await fetch('/api/db/revision');
+        const res = await fetch(`/api/db/revision?since=${encodeURIComponent(String(lastObservedServerRevision))}`);
         const data = res.ok ? await tryParseJsonResponse<any>(res) : null;
         if (!data) return;
         const rev = Number(data?.revision) || 0;
-        if (rev > lastObservedServerRevision) {
-          lastObservedServerRevision = rev;
-          const scopes = Array.isArray(data?.dirtyScopes) ? data.dirtyScopes : [];
-          // Mirror Express-side mutations (student exams, proctor broadcasts, schedules, config) to Firestore based on active role privileges
-          const q = loadQueue();
-          if (computePendingCount(q) === 0) {
-            const syncScopes: SyncScope[] = [];
-            if ((scopes.includes('sessions') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isProctor || currentStaffAccess.isTeacher)) {
-              syncScopes.push('sessions');
+        if (rev <= lastObservedServerRevision) return;
+
+        lastObservedServerRevision = rev;
+        const scopes = Array.isArray(data?.dirtyScopes) ? data.dirtyScopes : [];
+        const changedSessionIds: string[] = Array.isArray(data?.changedSessionIds) ? data.changedSessionIds : [];
+        const changedScheduleIds: string[] = Array.isArray(data?.changedScheduleIds) ? data.changedScheduleIds : [];
+
+        const q = loadQueue();
+        if (computePendingCount(q) > 0) return;
+
+        if (
+          scopes.includes('sessions') &&
+          changedSessionIds.length > 0 &&
+          (currentStaffAccess.isAdmin || currentStaffAccess.isProctor || currentStaffAccess.isTeacher)
+        ) {
+          const sRes = await fetch('/api/proctor/sessions');
+          const allSessions = sRes.ok ? await tryParseJsonResponse<StudentExamSession[]>(sRes) : null;
+          if (Array.isArray(allSessions)) {
+            const changedSet = new Set(changedSessionIds);
+            const matched = allSessions.filter(s => s?.id && changedSet.has(s.id));
+            if (matched.length > 0) {
+              notifyCloudMutation({
+                sessionPatches: matched.map(s => ({
+                  id: s.id,
+                  patch: {
+                    status: s.status,
+                    unlockLog: s.unlockLog,
+                    lockCount: s.lockCount,
+                    violations: s.violations,
+                    lastSeenAt: s.lastSeenAt,
+                    lastSyncedAt: s.lastSyncedAt,
+                    connectionStatus: s.connectionStatus,
+                    score: s.score,
+                    totalPoints: s.totalPoints,
+                    gradePercentage: s.gradePercentage,
+                  },
+                  fallbackRecord: s,
+                })),
+              });
             }
-            if ((scopes.includes('broadcasts') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isProctor)) {
-              syncScopes.push('broadcasts');
-            }
-            if ((scopes.includes('schedules') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isTeacher)) {
-              syncScopes.push('schedules');
-            }
-            if ((scopes.includes('questions') || scopes.includes('all')) && (currentStaffAccess.isAdmin || currentStaffAccess.isTeacher)) {
-              syncScopes.push('questions');
-            }
-            if ((scopes.includes('config') || scopes.includes('all')) && currentStaffAccess.isAdmin) {
-              syncScopes.push('config');
-            }
-            if (syncScopes.length > 0) {
-              notifyCloudMutation({ scopes: syncScopes, immediate: true });
+          }
+        }
+
+        if (
+          scopes.includes('broadcasts') &&
+          (currentStaffAccess.isAdmin || currentStaffAccess.isProctor)
+        ) {
+          notifyCloudMutation({ scopes: ['broadcasts'] });
+        }
+
+        if (
+          scopes.includes('schedules') &&
+          changedScheduleIds.length > 0 &&
+          (currentStaffAccess.isAdmin || currentStaffAccess.isTeacher)
+        ) {
+          const schRes = await fetch('/api/schedules');
+          const allSch = schRes.ok ? await tryParseJsonResponse<any[]>(schRes) : null;
+          if (Array.isArray(allSch)) {
+            const schSet = new Set(changedScheduleIds);
+            const matchedSch = allSch.filter(s => s?.id && schSet.has(s.id));
+            if (matchedSch.length > 0) {
+              notifyCloudMutation({
+                upserts: matchedSch.map(record => ({ collection: 'schedules' as const, record })),
+              });
             }
           }
         }
       } catch {
-        // Ignore transient network errors during background reconciliation
+        // Ignore transient network errors
       }
     })();
   }, SERVER_REVISION_POLL_MS);
@@ -1017,8 +1067,9 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
     return;
   }
 
-  const uid = auth.currentUser?.uid || null;
-  currentStaffAccess = await resolveCurrentFirebaseStaffAccess();
+  const user = getCachedSupabaseUser();
+  const uid = user?.id || null;
+  currentStaffAccess = await resolveCurrentSupabaseStaffAccess();
   emitStatus();
 
   if (!hasAnyStaffPrivilege()) {
@@ -1027,11 +1078,10 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
     return;
   }
 
-  // Bootstrap initial seed push ONLY for Admins if Firestore is still empty
   if (uid && currentStaffAccess.isAdmin && seedCheckedForUid !== uid && !isRestoringOrSeeding) {
     seedCheckedForUid = uid;
     try {
-      const exists = await checkFirestoreSeedExists();
+      const exists = await checkSupabaseSeedExists();
       if (!exists && canSyncNow()) {
         isRestoringOrSeeding = true;
         isSyncing = true;
@@ -1050,10 +1100,10 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
           'schedules',
           'sessions',
           'broadcasts',
-        ] as FirestoreCollectionName[]) {
+        ] as SupabaseCollectionName[]) {
           markPushed(col);
         }
-        const result = await syncAllCbtDataToFirestore({ data: backupData });
+        const result = await syncAllCbtDataToSupabase({ data: backupData });
         const q = loadQueue();
         q.dirtyScopes = [];
         q.upserts = [];
@@ -1062,9 +1112,6 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
         q.lastSyncedAt = result.syncedAt;
         q.lastError = null;
         saveQueue(q);
-      } else if (exists && canSyncNow()) {
-        // Ensure staff_access directory is synced cleanly on admin session connect
-        await syncStaffAccessDirectoryToFirestore().catch(() => 0);
       }
     } catch (err: any) {
       const q = loadQueue();
@@ -1077,10 +1124,9 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
     }
   }
 
-  // Attach realtime Firestore onSnapshot listeners for Admin, Guru Mapel, and Pengawas
   if (!unsubscribeSnapshots && canSyncNow() && hasAnyStaffPrivilege()) {
     try {
-      unsubscribeSnapshots = subscribeFirestoreCollections({
+      unsubscribeSnapshots = subscribeSupabaseCollections({
         onCollectionSnapshot: (colName, docs, isInitial) => {
           pendingInboundCollections.set(colName, { docs, isInitial });
           scheduleInboundMerge();
@@ -1088,8 +1134,8 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
         onCollectionError: (colName, err) => {
           const msg = err instanceof Error ? err.message : String(err);
           const q = loadQueue();
-          if (!q.lastError && !msg.includes('permission')) {
-            q.lastError = `Listener ${colName}: ${msg}`;
+          if (!q.lastError && !msg.toLowerCase().includes('permission')) {
+            q.lastError = `Realtime ${colName}: ${msg}`;
             saveQueue(q);
             emitStatus();
           }
@@ -1098,16 +1144,19 @@ async function ensureSeedAndAttachListeners(): Promise<void> {
       startServerRevisionPoller();
       emitStatus();
     } catch (err) {
-      console.warn('Tidak dapat memulai listener realtime Firestore:', err);
+      console.warn('Tidak dapat memulai listener realtime Supabase:', err);
     }
   }
 }
 
 export async function pullAndMergeAuthorizedCloudData(): Promise<void> {
-  if (typeof window === 'undefined' || !navigator.onLine || !auth.currentUser?.emailVerified) return;
+  const user = getCachedSupabaseUser();
+  if (typeof window === 'undefined' || !navigator.onLine || !isSupabaseConfigured || !isSupabaseUserEmailVerified(user)) {
+    return;
+  }
   try {
-    currentStaffAccess = await resolveCurrentFirebaseStaffAccess();
-    const pulled = await pullAllCbtDataFromFirestore();
+    currentStaffAccess = await resolveCurrentSupabaseStaffAccess();
+    const pulled = await pullAllCbtDataFromSupabase();
     const d = pulled?.data || {};
     const patchData: Record<string, any> = {};
     const upsertCollections: string[] = [];
@@ -1145,7 +1194,7 @@ export async function pullAndMergeAuthorizedCloudData(): Promise<void> {
       });
     }
   } catch (err) {
-    console.warn('Sinkronisasi awal data staf dari Firestore dilewati:', err);
+    console.warn('Sinkronisasi awal data staf dari Supabase dilewati:', err);
   }
 }
 
@@ -1194,7 +1243,8 @@ export function startCloudSyncEngine(): () => void {
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
 
-  unsubscribeAuth = subscribeFirebaseAuth(user => {
+  unsubscribeAuth = subscribeSupabaseAuth(user => {
+    invalidateCachedStaffAccess();
     if (!user) {
       seedCheckedForUid = null;
       currentStaffAccess = {
@@ -1217,7 +1267,6 @@ export function startCloudSyncEngine(): () => void {
     }
   });
 
-  // Initial engine check + auto seed + listeners + flush any offline backlog
   void refreshCloudConnectionAndListeners();
 
   return () => {

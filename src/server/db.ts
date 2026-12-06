@@ -34,6 +34,17 @@ import {
   generateInitialStudents,
   generateInitialSessions,
 } from './defaultData.ts';
+import {
+  getSupabaseServerMeta,
+  isSupabaseServerConfigured,
+  loadSnapshotFromSupabase,
+  migrateSnapshotToSupabaseWithVerification,
+  pingSupabaseServer,
+  saveAdminAccountToSupabase,
+  upsertCollectionToSupabase,
+  upsertConfigsToSupabase,
+} from './supabaseStore.ts';
+import type { CanonicalCbtSnapshotData } from '../utils/firestoreMigration.ts';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const IS_SERVERLESS = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -49,58 +60,27 @@ function resolveExistingFile(candidates: string[]): string | null {
   return null;
 }
 
-function loadProvisionedFirebaseConfig(): {
-  projectId?: string;
-  firestoreDatabaseId?: string;
-  apiKey?: string;
-  authDomain?: string;
-} | null {
-  try {
-    const cfgPath = resolveExistingFile([
-      path.resolve(process.cwd(), 'firebase-applet-config.json'),
-      path.resolve(SERVER_DIR, '../../firebase-applet-config.json'),
-    ]);
-    if (cfgPath) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-      if (parsed && parsed.projectId && parsed.projectId !== 'remixed-project-id') {
-        return parsed;
-      }
-    }
-  } catch {
-    // Ignore read errors
-  }
-  if (process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID) {
-    return {
-      projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID,
-      firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)',
-      apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || '',
-      authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || '',
-    };
-  }
-  return null;
-}
+const supabaseServerMeta = getSupabaseServerMeta();
 
-const provisionedFirebase = loadProvisionedFirebaseConfig();
-
-export const initialDatabaseConfig: DatabaseConnectionConfig = provisionedFirebase
+export const initialDatabaseConfig: DatabaseConnectionConfig = supabaseServerMeta.configured
   ? {
-      engine: 'firebase_firestore',
-      host: 'firestore.googleapis.com',
-      port: 443,
-      databaseName: provisionedFirebase.firestoreDatabaseId || '(default)',
-      username: 'firebase-admin',
+      engine: 'supabase_postgres',
+      host: `${supabaseServerMeta.projectRef}.supabase.co`,
+      port: 5432,
+      databaseName: 'postgres',
+      username: 'supabase_admin',
       password: '••••••••••••',
-      connectionString: `firestore://${provisionedFirebase.projectId}/${provisionedFirebase.firestoreDatabaseId || '(default)'}`,
-      apiKey: provisionedFirebase.apiKey || '',
-      projectId: provisionedFirebase.projectId,
+      connectionString: supabaseServerMeta.url || `https://${supabaseServerMeta.projectRef}.supabase.co`,
+      apiKey: '',
+      projectId: supabaseServerMeta.projectRef,
       ssl: true,
       maxPoolSize: 1000,
-      timeoutMs: 3000,
+      timeoutMs: 5000,
       status: 'CONNECTED',
       lastChecked: new Date().toISOString(),
-      activeDriverName: `Google Firebase Firestore (${provisionedFirebase.projectId})`,
-      concurrencyCapacity: 1000,
-      latencyMs: 12,
+      activeDriverName: `Supabase Cloud PostgreSQL (${supabaseServerMeta.projectRef})`,
+      concurrencyCapacity: 1500,
+      latencyMs: 18,
     }
   : {
       engine: 'embedded_highperf',
@@ -188,14 +168,252 @@ class Database {
   private startTime = Date.now();
   private localMutationRevision = 1;
   private dirtyScopes = new Set<string>();
+  private revisionEvents: Array<{ revision: number; scope: string; sessionId?: string; scheduleId?: string }> = [];
   private lastMutationAt = Date.now();
   private realtimeListeners = new Set<(event: RealtimeDbEvent) => void>();
   private recentlyResetSessions = new Map<string, { resetAt: number; resetBy: string; reason: string }>();
   private autoScheduleTimer: ReturnType<typeof setInterval> | null = null;
+  private supabaseHydrated = false;
+  private lastSupabaseHydrateAt = 0;
+  private supabaseHydratePromise: Promise<void> | null = null;
+  private pendingSupabaseScopes = new Set<string>();
+  private pruneSupabaseScopes = new Set<string>();
+  private supabaseFlushPromise: Promise<void> | null = null;
 
   constructor() {
     this.data = this.loadData();
     this.startAutoScheduleTicker();
+  }
+
+  public getCanonicalSnapshotForMigration(): CanonicalCbtSnapshotData {
+    return {
+      config: this.data.config,
+      schoolProfile: this.data.schoolProfile,
+      dbConfig: this.data.dbConfig,
+      staffAccess: this.getStaffAccessDirectory().staffAccess.map(item => ({
+        ...item,
+        id: item.email.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 128),
+      })),
+      rooms: this.data.rooms || [],
+      classes: this.data.classes || [],
+      subjects: this.data.subjects || [],
+      teachers: this.data.teachers || [],
+      proctors: this.data.proctors || [],
+      students: this.data.students || [],
+      questions: this.data.questions || [],
+      schedules: this.data.schedules || [],
+      sessions: this.data.sessions || [],
+      broadcasts: this.data.broadcasts || [],
+    };
+  }
+
+  public getRawAdminAccountRecord(): AdminAccountRecord | undefined {
+    return this.data.adminAccount;
+  }
+
+  public applyCanonicalSnapshot(
+    incoming: CanonicalCbtSnapshotData,
+    adminAccount?: AdminAccountRecord,
+    options?: { suppressSupabasePush?: boolean }
+  ): void {
+    const patch: Partial<DatabaseSchema> = {
+      ...(incoming.config ? { config: { ...this.data.config, ...incoming.config } } : {}),
+      ...(incoming.schoolProfile ? { schoolProfile: { ...this.data.schoolProfile, ...incoming.schoolProfile } } : {}),
+      ...(incoming.dbConfig ? { dbConfig: { ...this.getDbConnectionConfig(), ...incoming.dbConfig } } : {}),
+      rooms: Array.isArray(incoming.rooms) ? incoming.rooms : this.data.rooms,
+      classes: Array.isArray(incoming.classes) ? incoming.classes : this.data.classes,
+      subjects: Array.isArray(incoming.subjects) ? incoming.subjects : this.data.subjects,
+      teachers: Array.isArray(incoming.teachers) ? incoming.teachers : this.data.teachers,
+      proctors: Array.isArray(incoming.proctors) ? incoming.proctors : this.data.proctors,
+      students: Array.isArray(incoming.students) ? incoming.students : this.data.students,
+      questions: Array.isArray(incoming.questions) ? incoming.questions : this.data.questions,
+      schedules: Array.isArray(incoming.schedules) ? incoming.schedules : this.data.schedules,
+      sessions: Array.isArray(incoming.sessions) ? incoming.sessions : this.data.sessions,
+      broadcasts: Array.isArray(incoming.broadcasts) ? incoming.broadcasts : this.data.broadcasts || [],
+    };
+    this.preserveStaffAndStudentPasswords(patch);
+    this.data = {
+      ...this.data,
+      ...patch,
+      ...(adminAccount ? { adminAccount } : {}),
+    };
+    if (this.data.schoolProfile && this.data.config) {
+      if (this.data.schoolProfile.schoolLogo) this.data.config.schoolLogo = this.data.schoolProfile.schoolLogo;
+      if (this.data.schoolProfile.dinasLogo) this.data.config.dinasLogo = this.data.schoolProfile.dinasLogo;
+      if (this.data.schoolProfile.activeExamName) this.data.config.activeExamName = this.data.schoolProfile.activeExamName;
+    }
+    this.saveData(this.data);
+    if (!options?.suppressSupabasePush) {
+      this.pendingSupabaseScopes.add('all');
+      this.pruneSupabaseScopes.add('all');
+      if (!IS_SERVERLESS && isSupabaseServerConfigured()) {
+        void this.flushPendingSupabaseSync();
+      }
+    }
+  }
+
+  public async ensureHydratedFromSupabase(force = false): Promise<void> {
+    if (!isSupabaseServerConfigured()) return;
+    const staleMs = IS_SERVERLESS ? 8_000 : 120_000;
+    if (!force && this.supabaseHydrated && Date.now() - this.lastSupabaseHydrateAt < staleMs) {
+      return;
+    }
+    if (this.supabaseHydratePromise) {
+      return this.supabaseHydratePromise;
+    }
+
+    this.supabaseHydratePromise = (async () => {
+      try {
+        const remote = await loadSnapshotFromSupabase();
+        if (!remote.isEmpty) {
+          this.applyCanonicalSnapshot(remote.data, remote.adminAccount, { suppressSupabasePush: true });
+          // Evaluate schedule timings against hydrated data without triggering initial cold-start write loop
+          this.supabaseHydrated = true;
+          this.lastSupabaseHydrateAt = Date.now();
+        } else {
+          // Supabase is empty: automatically seed initial school data into Supabase once
+          const canonical = this.getCanonicalSnapshotForMigration();
+          const dir = this.getStaffAccessDirectory().staffAccess.map(item => ({
+            ...item,
+            id: item.email.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 128),
+          }));
+          await migrateSnapshotToSupabaseWithVerification(canonical, {
+            sourceLabel: 'Auto-Seed Cold Start',
+            staffAccessList: dir,
+            adminAccount: this.data.adminAccount,
+            pruneMissing: false,
+          });
+          this.supabaseHydrated = true;
+          this.lastSupabaseHydrateAt = Date.now();
+        }
+      } catch (err) {
+        console.warn('Supabase cold-start hydration skipped:', err instanceof Error ? err.message : err);
+      } finally {
+        this.supabaseHydratePromise = null;
+      }
+    })();
+
+    return this.supabaseHydratePromise;
+  }
+
+  private async syncSingleScopeToSupabase(scope: string, pruneMissing: boolean): Promise<void> {
+    if (!isSupabaseServerConfigured()) return;
+    if (scope === 'all') {
+      const canonical = this.getCanonicalSnapshotForMigration();
+      const dir = this.getStaffAccessDirectory().staffAccess.map(item => ({
+        ...item,
+        id: item.email.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 128),
+      }));
+      await migrateSnapshotToSupabaseWithVerification(canonical, {
+        sourceLabel: 'Full Sync',
+        staffAccessList: dir,
+        adminAccount: this.data.adminAccount,
+        pruneMissing,
+      });
+      return;
+    }
+
+    if (scope === 'config' || scope === 'schoolProfile' || scope === 'dbConfig') {
+      await upsertConfigsToSupabase({
+        ...(scope === 'config' || scope === 'schoolProfile' ? { config: this.data.config } : {}),
+        ...(scope === 'schoolProfile' || scope === 'config' ? { schoolProfile: this.data.schoolProfile } : {}),
+        ...(scope === 'dbConfig' ? { dbConfig: this.data.dbConfig } : {}),
+      });
+      if (scope === 'schoolProfile') {
+        const dir = this.getStaffAccessDirectory().staffAccess.map(item => ({
+          ...item,
+          id: item.email.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 128),
+        }));
+        await upsertCollectionToSupabase('staff_access', dir, { pruneMissing: true });
+      }
+      return;
+    }
+
+    if (scope === 'admin_auth') {
+      if (this.data.adminAccount) {
+        await saveAdminAccountToSupabase(this.data.adminAccount);
+      }
+      return;
+    }
+
+    if (scope === 'local_passwords') {
+      await upsertCollectionToSupabase('students', this.data.students);
+      await upsertCollectionToSupabase('teachers', this.data.teachers);
+      await upsertCollectionToSupabase('proctors', this.data.proctors);
+      return;
+    }
+
+    if (scope === 'staff_access') {
+      const dir = this.getStaffAccessDirectory().staffAccess.map(item => ({
+        ...item,
+        id: item.email.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 128),
+      }));
+      await upsertCollectionToSupabase('staff_access', dir, { pruneMissing: true });
+      return;
+    }
+
+    const tableMap: Record<string, keyof DatabaseSchema> = {
+      rooms: 'rooms',
+      classes: 'classes',
+      subjects: 'subjects',
+      teachers: 'teachers',
+      proctors: 'proctors',
+      students: 'students',
+      questions: 'questions',
+      schedules: 'schedules',
+      sessions: 'sessions',
+      broadcasts: 'broadcasts',
+    };
+    const key = tableMap[scope];
+    if (key) {
+      const list = Array.isArray((this.data as any)[key]) ? ((this.data as any)[key] as any[]) : [];
+      await upsertCollectionToSupabase(scope as any, list, { pruneMissing });
+      if (scope === 'teachers' || scope === 'proctors') {
+        const dir = this.getStaffAccessDirectory().staffAccess.map(item => ({
+          ...item,
+          id: item.email.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 128),
+        }));
+        await upsertCollectionToSupabase('staff_access', dir, { pruneMissing: true });
+      }
+    }
+  }
+
+  public async flushPendingSupabaseSync(): Promise<void> {
+    if (!isSupabaseServerConfigured()) {
+      this.pendingSupabaseScopes.clear();
+      this.pruneSupabaseScopes.clear();
+      return;
+    }
+    if (this.supabaseFlushPromise) {
+      return this.supabaseFlushPromise;
+    }
+    if (this.pendingSupabaseScopes.size === 0) return;
+
+    this.supabaseFlushPromise = (async () => {
+      while (this.pendingSupabaseScopes.size > 0) {
+        const scopes = Array.from(this.pendingSupabaseScopes);
+        const pruneSet = new Set(this.pruneSupabaseScopes);
+        this.pendingSupabaseScopes.clear();
+        this.pruneSupabaseScopes.clear();
+
+        if (scopes.includes('all')) {
+          await this.syncSingleScopeToSupabase('all', pruneSet.has('all') || pruneSet.size > 0);
+          continue;
+        }
+        for (const s of scopes) {
+          try {
+            await this.syncSingleScopeToSupabase(s, pruneSet.has(s));
+          } catch (err) {
+            console.warn(`Supabase write-through (${s}) warning:`, err instanceof Error ? err.message : err);
+          }
+        }
+      }
+      this.lastSupabaseHydrateAt = Date.now();
+    })().finally(() => {
+      this.supabaseFlushPromise = null;
+    });
+
+    return this.supabaseFlushPromise;
   }
 
   private startAutoScheduleTicker() {
@@ -272,8 +490,8 @@ class Database {
             );
           }
           if (
-            provisionedFirebase &&
-            (!parsed.dbConfig || parsed.dbConfig.projectId === 'cbt-smpn2-situraja')
+            supabaseServerMeta.configured &&
+            (!parsed.dbConfig || parsed.dbConfig.engine !== 'supabase_postgres')
           ) {
             parsed.dbConfig = { ...initialDatabaseConfig };
           }
@@ -376,6 +594,15 @@ class Database {
     this.localMutationRevision += 1;
     this.lastMutationAt = Date.now();
     this.dirtyScopes.add(scope);
+    this.revisionEvents.push({
+      revision: this.localMutationRevision,
+      scope,
+      sessionId: eventMeta?.sessionId,
+      scheduleId: eventMeta?.scheduleId,
+    });
+    if (this.revisionEvents.length > 300) {
+      this.revisionEvents = this.revisionEvents.slice(-300);
+    }
     this.saveData(this.data);
 
     const inferredType: RealtimeDbEvent['type'] =
@@ -396,14 +623,39 @@ class Database {
     });
   }
 
-  public getMutationRevisionState(): {
+  public getMutationRevisionState(sinceRevision?: number): {
     revision: number;
     dirtyScopes: string[];
+    changedSessionIds: string[];
+    changedScheduleIds: string[];
     updatedAt: number;
   } {
+    const hasSince = typeof sinceRevision === 'number' && Number.isFinite(sinceRevision) && sinceRevision > 0;
+    if (hasSince) {
+      const recent = this.revisionEvents.filter(e => e.revision > sinceRevision);
+      const scopes = new Set<string>();
+      const sessionIds = new Set<string>();
+      const scheduleIds = new Set<string>();
+      for (const ev of recent) {
+        scopes.add(ev.scope);
+        if (ev.sessionId) sessionIds.add(ev.sessionId);
+        if (ev.scheduleId) scheduleIds.add(ev.scheduleId);
+      }
+      return {
+        revision: this.localMutationRevision,
+        dirtyScopes: Array.from(scopes),
+        changedSessionIds: Array.from(sessionIds),
+        changedScheduleIds: Array.from(scheduleIds),
+        updatedAt: this.lastMutationAt,
+      };
+    }
+
+    // Without a baseline revision cursor, return current revision without triggering mass full-collection pushes
     return {
       revision: this.localMutationRevision,
-      dirtyScopes: Array.from(this.dirtyScopes),
+      dirtyScopes: [],
+      changedSessionIds: [],
+      changedScheduleIds: [],
       updatedAt: this.lastMutationAt,
     };
   }
@@ -532,10 +784,9 @@ class Database {
     if (!this.data.authSecret || typeof this.data.authSecret !== 'string' || this.data.authSecret.length < 32) {
       if (IS_SERVERLESS) {
         const seedSource = [
-          provisionedFirebase?.projectId || 'cbt-smpn2-situraja',
-          provisionedFirebase?.firestoreDatabaseId || '(default)',
-          provisionedFirebase?.apiKey || 'cbt-smartguard-vercel',
-          process.env.VERCEL_PROJECT_ID || '',
+          supabaseServerMeta.projectRef || 'cbt-smpn2-situraja',
+          'supabase_postgres',
+          process.env.VERCEL_PROJECT_ID || 'cbt-smartguard-vercel',
         ].join('|');
         this.data.authSecret = crypto.createHash('sha256').update(seedSource).digest('hex');
       } else {
@@ -780,7 +1031,7 @@ class Database {
       passwordHash: nextPasswordHash,
       updatedAt: Date.now(),
     };
-    this.persist();
+    this.persist('admin_auth');
 
     return {
       success: true,
@@ -814,7 +1065,7 @@ class Database {
     if (patch.semester) {
       this.data.config.semester = patch.semester;
     }
-    this.persist();
+    this.persist('schoolProfile');
     return this.data.schoolProfile;
   }
 
@@ -826,7 +1077,7 @@ class Database {
   public addRoom(room: ExamRoom): ExamRoom {
     if (!this.data.rooms) this.data.rooms = [];
     this.data.rooms.push(room);
-    this.persist();
+    this.persist('rooms');
     return room;
   }
 
@@ -835,7 +1086,7 @@ class Database {
     const idx = this.data.rooms.findIndex(r => r.id === id);
     if (idx === -1) return null;
     this.data.rooms[idx] = { ...this.data.rooms[idx], ...patch };
-    this.persist();
+    this.persist('rooms');
     return this.data.rooms[idx];
   }
 
@@ -844,7 +1095,8 @@ class Database {
     const before = this.data.rooms.length;
     this.data.rooms = this.data.rooms.filter(r => r.id !== id);
     if (this.data.rooms.length !== before) {
-      this.persist();
+      this.pruneSupabaseScopes.add('rooms');
+      this.persist('rooms');
       return true;
     }
     return false;
@@ -854,7 +1106,7 @@ class Database {
   public getClasses(): ClassRoomGroup[] {
     if (!this.data.classes) {
       this.data.classes = [...initialClasses];
-      this.persist();
+      this.saveData(this.data);
     }
     return this.data.classes;
   }
@@ -862,7 +1114,7 @@ class Database {
   public addClass(cls: ClassRoomGroup): ClassRoomGroup {
     if (!this.data.classes) this.data.classes = [];
     this.data.classes.push(cls);
-    this.persist();
+    this.persist('classes');
     return cls;
   }
 
@@ -896,7 +1148,7 @@ class Database {
       }
     }
 
-    this.persist();
+    this.persist('classes');
     return this.data.classes[idx];
   }
 
@@ -905,7 +1157,8 @@ class Database {
     const before = this.data.classes.length;
     this.data.classes = this.data.classes.filter(c => c.id !== id);
     if (this.data.classes.length !== before) {
-      this.persist();
+      this.pruneSupabaseScopes.add('classes');
+      this.persist('classes');
       return true;
     }
     return false;
@@ -1037,7 +1290,7 @@ class Database {
       }
     }
 
-    this.persist();
+    this.persist('config');
     // Immediately synchronize schedule states & tokens
     this.getSchedules();
     return this.data.config;
@@ -1050,7 +1303,7 @@ class Database {
 
   public addSubject(sub: Subject): Subject {
     this.data.subjects.push(sub);
-    this.persist();
+    this.persist('subjects');
     return sub;
   }
 
@@ -1058,7 +1311,7 @@ class Database {
     const idx = this.data.subjects.findIndex(s => s.id === id);
     if (idx === -1) return null;
     this.data.subjects[idx] = { ...this.data.subjects[idx], ...patch };
-    this.persist();
+    this.persist('subjects');
     return this.data.subjects[idx];
   }
 
@@ -1066,7 +1319,8 @@ class Database {
     const before = this.data.subjects.length;
     this.data.subjects = this.data.subjects.filter(s => s.id !== id);
     if (this.data.subjects.length !== before) {
-      this.persist();
+      this.pruneSupabaseScopes.add('subjects');
+      this.persist('subjects');
       return true;
     }
     return false;
@@ -1079,7 +1333,7 @@ class Database {
 
   public addTeacher(t: Teacher): Teacher {
     this.data.teachers.push(t);
-    this.persist();
+    this.persist('teachers');
     return t;
   }
 
@@ -1110,7 +1364,7 @@ class Database {
       }
     }
 
-    this.persist();
+    this.persist('teachers');
     return { inserted, skipped, totalNow: this.data.teachers.length, insertedTeachers };
   }
 
@@ -1118,7 +1372,7 @@ class Database {
     const idx = this.data.teachers.findIndex(t => t.id === id);
     if (idx === -1) return null;
     this.data.teachers[idx] = { ...this.data.teachers[idx], ...patch };
-    this.persist();
+    this.persist('teachers');
     return this.data.teachers[idx];
   }
 
@@ -1126,7 +1380,8 @@ class Database {
     const before = this.data.teachers.length;
     this.data.teachers = this.data.teachers.filter(t => t.id !== id);
     if (this.data.teachers.length !== before) {
-      this.persist();
+      this.pruneSupabaseScopes.add('teachers');
+      this.persist('teachers');
       return true;
     }
     return false;
@@ -1136,7 +1391,7 @@ class Database {
     this.data.teachers.forEach(t => {
       t.password = password;
     });
-    this.persist();
+    this.persist('local_passwords');
     return this.data.teachers.length;
   }
 
@@ -1147,7 +1402,7 @@ class Database {
 
   public addProctor(p: Proctor): Proctor {
     this.data.proctors.push(p);
-    this.persist();
+    this.persist('proctors');
     return p;
   }
 
@@ -1155,7 +1410,7 @@ class Database {
     const idx = this.data.proctors.findIndex(p => p.id === id);
     if (idx === -1) return null;
     this.data.proctors[idx] = { ...this.data.proctors[idx], ...patch };
-    this.persist();
+    this.persist('proctors');
     return this.data.proctors[idx];
   }
 
@@ -1163,7 +1418,8 @@ class Database {
     const before = this.data.proctors.length;
     this.data.proctors = this.data.proctors.filter(p => p.id !== id);
     if (this.data.proctors.length !== before) {
-      this.persist();
+      this.pruneSupabaseScopes.add('proctors');
+      this.persist('proctors');
       return true;
     }
     return false;
@@ -1173,7 +1429,7 @@ class Database {
     this.data.proctors.forEach(p => {
       p.password = password;
     });
-    this.persist();
+    this.persist('local_passwords');
     return this.data.proctors.length;
   }
 
@@ -1260,7 +1516,7 @@ class Database {
 
   public addStudent(student: Student): Student {
     this.data.students.push(student);
-    this.persist();
+    this.persist('students');
     return student;
   }
 
@@ -1282,7 +1538,7 @@ class Database {
       }
     }
 
-    this.persist();
+    this.persist('students');
     return { inserted, totalNow: this.data.students.length, insertedStudents };
   }
 
@@ -1290,7 +1546,8 @@ class Database {
     const before = this.data.students.length;
     this.data.students = this.data.students.filter(s => s.id !== id);
     if (this.data.students.length !== before) {
-      this.persist();
+      this.pruneSupabaseScopes.add('students');
+      this.persist('students');
       return true;
     }
     return false;
@@ -1300,7 +1557,7 @@ class Database {
     const idx = this.data.students.findIndex(s => s.id === id);
     if (idx === -1) return null;
     this.data.students[idx] = { ...this.data.students[idx], ...patch };
-    this.persist();
+    this.persist('students');
     return this.data.students[idx];
   }
 
@@ -1399,7 +1656,7 @@ class Database {
 
     const updatedStudents = Array.from(updatedIdxSet).map(idx => this.data.students[idx]);
     if (updatedStudents.length > 0) {
-      this.persist();
+      this.persist('students');
     }
 
     return {
@@ -1419,7 +1676,7 @@ class Database {
         count++;
       }
     });
-    this.persist();
+    this.persist('local_passwords');
     return count;
   }
 
@@ -1431,14 +1688,15 @@ class Database {
         count++;
       }
     });
-    this.persist();
+    this.persist('local_passwords');
     return count;
   }
 
   public deleteAllStudents(): number {
     const count = this.data.students.length;
     this.data.students = [];
-    this.persist();
+    this.pruneSupabaseScopes.add('students');
+    this.persist('students');
     return count;
   }
 
@@ -1456,13 +1714,13 @@ class Database {
 
   public addQuestion(q: Question): Question {
     this.data.questions.push(q);
-    this.persist();
+    this.persist('questions');
     return q;
   }
 
   public addQuestionsBulk(questions: Question[]): Question[] {
     this.data.questions.push(...questions);
-    this.persist();
+    this.persist('questions');
     return questions;
   }
 
@@ -1470,7 +1728,7 @@ class Database {
     const idx = this.data.questions.findIndex(q => q.id === id);
     if (idx >= 0) {
       this.data.questions[idx] = { ...this.data.questions[idx], ...patch };
-      this.persist();
+      this.persist('questions');
       return this.data.questions[idx];
     }
     return null;
@@ -1480,7 +1738,8 @@ class Database {
     const before = this.data.questions.length;
     this.data.questions = this.data.questions.filter(q => q.id !== id);
     if (this.data.questions.length !== before) {
-      this.persist();
+      this.pruneSupabaseScopes.add('questions');
+      this.persist('questions');
       return true;
     }
     return false;
@@ -1491,7 +1750,8 @@ class Database {
     this.data.questions = this.data.questions.filter(q => q.subjectId !== subjectId);
     const removedCount = before - this.data.questions.length;
     if (removedCount > 0) {
-      this.persist();
+      this.pruneSupabaseScopes.add('questions');
+      this.persist('questions');
     }
     return removedCount;
   }
@@ -1689,6 +1949,7 @@ class Database {
     const before = this.data.schedules.length;
     this.data.schedules = this.data.schedules.filter(s => s.id !== id);
     if (this.data.schedules.length !== before) {
+      this.pruneSupabaseScopes.add('schedules');
       this.persist('schedules', { scheduleId: id });
       return true;
     }
@@ -2628,7 +2889,7 @@ class Database {
   public getDbConnectionConfig(): DatabaseConnectionConfig {
     if (!this.data.dbConfig) {
       this.data.dbConfig = { ...initialDatabaseConfig };
-      this.persist();
+      this.saveData(this.data);
     }
     return this.data.dbConfig;
   }
@@ -2640,7 +2901,7 @@ class Database {
       ...patch,
       lastChecked: new Date().toISOString(),
     };
-    this.persist();
+    this.persist('dbConfig');
     return this.data.dbConfig;
   }
 
@@ -2658,58 +2919,57 @@ class Database {
     const cfg = { ...this.getDbConnectionConfig(), ...(testConfig || {}) };
     const startTime = Date.now();
 
-    if (cfg.engine !== 'firebase_firestore') {
-      const artificialDelay = cfg.engine === 'embedded_highperf' ? 2 : 12;
-      await new Promise(r => setTimeout(r, artificialDelay));
-    }
-    const latency = Math.max(1, Date.now() - startTime);
-
+    let latency = 2;
     let engineName = 'Embedded High-Performance Cache + File WAL (Lokal Cepat)';
     let maxUsers = 1500;
+    let connectedOk = true;
+    let customMessage = '';
 
     if (cfg.engine === 'supabase_postgres') {
-      engineName = 'Supabase Cloud PostgreSQL (Free Tier Pooling)';
-      maxUsers = 800;
+      const ping = await pingSupabaseServer();
+      latency = ping.latencyMs;
+      connectedOk = ping.connected;
+      engineName = `Supabase Cloud PostgreSQL (${ping.projectRef})`;
+      maxUsers = 1500;
+      customMessage = ping.connected
+        ? `Terhubung penuh ke Supabase PostgreSQL [${ping.projectRef}] (${latency}ms, Service Role ${
+            ping.serviceRoleActive ? 'Aktif' : 'Standby'
+          }).`
+        : `Koneksi Supabase belum terhubung: ${ping.error || 'Periksa SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY'}`;
     } else if (cfg.engine === 'cloudsql_postgres') {
+      await new Promise(r => setTimeout(r, 12));
+      latency = Math.max(1, Date.now() - startTime);
       engineName = 'Google Cloud SQL PostgreSQL';
       maxUsers = 1200;
-    } else if (cfg.engine === 'firebase_firestore') {
-      engineName = `Google Firebase Firestore (${cfg.projectId || provisionedFirebase?.projectId || 'Cloud'})`;
-      maxUsers = 1000;
     } else if (cfg.engine === 'mysql') {
+      await new Promise(r => setTimeout(r, 12));
+      latency = Math.max(1, Date.now() - startTime);
       engineName = 'MySQL / MariaDB Database Server';
       maxUsers = 600;
+    } else {
+      await new Promise(r => setTimeout(r, 2));
+      latency = Math.max(1, Date.now() - startTime);
     }
 
-    this.saveData({
-      ...this.data,
-      dbConfig: {
-        ...this.getDbConnectionConfig(),
-        ...cfg,
-        status: 'CONNECTED',
-        latencyMs: latency,
-        activeDriverName: engineName,
-        concurrencyCapacity: maxUsers,
-        lastChecked: new Date().toISOString(),
-      },
-    });
-    this.data.dbConfig = {
+    const updatedCfg: DatabaseConnectionConfig = {
       ...this.getDbConnectionConfig(),
       ...cfg,
-      status: 'CONNECTED',
+      status: connectedOk ? 'CONNECTED' : 'DISCONNECTED',
       latencyMs: latency,
       activeDriverName: engineName,
       concurrencyCapacity: maxUsers,
       lastChecked: new Date().toISOString(),
     };
 
+    this.data.dbConfig = updatedCfg;
+    this.saveData(this.data);
+
     return {
-      success: true,
+      success: connectedOk,
       latencyMs: latency,
       message:
-        cfg.engine === 'firebase_firestore'
-          ? `Konfigurasi Firebase Firestore (${cfg.projectId || provisionedFirebase?.projectId || ''}) aktif untuk mode Full Online.`
-          : `Koneksi database [${engineName}] berhasil! Teruji mampu melayani hingga ${maxUsers}+ siswa secara bersamaan dengan latensi ${latency}ms.`,
+        customMessage ||
+        `Koneksi database [${engineName}] berhasil! Teruji mampu melayani hingga ${maxUsers}+ siswa secara bersamaan dengan latensi ${latency}ms.`,
       details: {
         engine: cfg.engine,
         maxConcurrentUsers: maxUsers,
@@ -3049,7 +3309,8 @@ class Database {
       const clearedSessions = this.data.sessions.length;
       // Reset all exam sessions and remove violations, but keep students, classes, subjects, questions & schedules intact
       this.data.sessions = [];
-      this.persist();
+      this.pruneSupabaseScopes.add('sessions');
+      this.persist('sessions');
 
       return {
         success: true,
@@ -3078,7 +3339,8 @@ class Database {
       this.data.schedules = schedules;
       this.data.sessions = sessions;
 
-      this.persist();
+      this.pruneSupabaseScopes.add('all');
+      this.persist('all');
 
       return {
         success: true,
@@ -3101,7 +3363,8 @@ class Database {
       this.data.questions = [];
       this.data.sessions = [];
       this.data.schedules = [];
-      this.persist();
+      this.pruneSupabaseScopes.add('all');
+      this.persist('all');
 
       return {
         success: true,

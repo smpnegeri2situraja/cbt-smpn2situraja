@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/dompurify": "^3.0.5",
     "@types/katex": "^0.16.8",
@@ -20,7 +21,6 @@
     "dompurify": "^3.5.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
-    "firebase": "^13.4.0",
     "jszip": "^3.10.2",
     "katex": "^0.19.1",
     "lucide-react": "^0.546.0",

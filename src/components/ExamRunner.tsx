@@ -8,7 +8,6 @@ import {
   ViolationRecord,
 } from '../types/cbt.ts';
 import {
-  saveExamAnswer,
   syncExamSessionData,
   reportExamViolation,
   finishExamSession,
@@ -98,7 +97,11 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, any>>(() => {
     const cached = loadOfflineExamSnapshot(initialSession.id);
-    if (cached && cached.answers && Object.keys(cached.answers).length >= Object.keys(initialSession.answers || {}).length) {
+    if (
+      cached &&
+      cached.answers &&
+      (cached.dirtyAnswers || Object.keys(cached.answers).length >= Object.keys(initialSession.answers || {}).length)
+    ) {
       return { ...(initialSession.answers || {}), ...cached.answers };
     }
     return initialSession.answers || {};
@@ -201,8 +204,8 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     };
   });
   const remainingSecRef = useRef<number>(initialRemainingSeconds);
-  const answersRef = useRef<Record<string, any>>(initialSession.answers || {});
-  const doubtfulsRef = useRef<Record<string, boolean>>(initialSession.doubtfulAnswers || {});
+  const answersRef = useRef<Record<string, any>>(answers);
+  const doubtfulsRef = useRef<Record<string, boolean>>(doubtfuls);
   const autoSubmittingRef = useRef<boolean>(false);
   const isSubmittedRef = useRef<boolean>(initialSession.status === 'SUBMITTED');
   const isLockedRef = useRef<boolean>(initialSession.status === 'LOCKED');
@@ -492,20 +495,24 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     [session.id, config?.maxViolations, showWarningToast]
   );
 
-  const flushQueuedOfflineWork = useCallback(async () => {
+  const flushQueuedOfflineWork = useCallback(async (options?: { urgentOnly?: boolean }) => {
     if (isSubmittedRef.current || isResetRef.current) return false;
     const snap = loadOfflineExamSnapshot(session.id);
     if (!snap) return false;
-    const hasWork = snap.dirtyAnswers || (snap.queuedViolations && snap.queuedViolations.length > 0) || snap.pendingFinish;
+    const hasViolations = Array.isArray(snap.queuedViolations) && snap.queuedViolations.length > 0;
+    if (options?.urgentOnly && !snap.pendingFinish && !hasViolations) {
+      return true;
+    }
+    const hasWork = snap.dirtyAnswers || hasViolations || snap.pendingFinish;
     if (!hasWork) {
       setHasPendingOfflineSync(false);
       return true;
     }
 
     setIsFlushingOffline(true);
-    setSavingStatus('Menyinkronkan data offline...');
+    setSavingStatus('Menyinkronkan ke DB...');
     try {
-      const result = await flushOfflineExamQueue(session.id);
+      const result = await flushOfflineExamQueue(session.id, options);
       if (result.wasReset) {
         handleRemoteSessionReset(result.resetReason);
         return false;
@@ -521,9 +528,11 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
         return true;
       }
       if (result.synced) {
-        setHasPendingOfflineSync(false);
+        if (!options?.urgentOnly) {
+          setHasPendingOfflineSync(false);
+          setSavingStatus('Tersinkron ke DB');
+        }
         setIsOfflineMode(false);
-        setSavingStatus('Tersimpan');
         setLastAutoSyncAt(Date.now());
         if (result.session) {
           setSession(prev => ({
@@ -603,8 +612,8 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
         return;
       }
 
-      // Flush any offline buffered answers/violations/finish immediately upon connectivity
-      void flushQueuedOfflineWork();
+      // Only flush urgent items (violations / pending finish) during 10s heartbeat; regular answers batch-sync every 5 minutes
+      void flushQueuedOfflineWork({ urgentOnly: true });
 
       if (syncData.status === 'IN_PROGRESS' && isLockedRef.current) {
         isLockedRef.current = false;
@@ -733,7 +742,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     const handleOnline = () => {
       setIsOfflineMode(false);
       void sendExamHeartbeat(session.id).catch(() => {});
-      void flushQueuedOfflineWork().then(() => {
+      void flushQueuedOfflineWork({ urgentOnly: false }).then(() => {
         void syncWithServer(false);
       });
     };
@@ -743,10 +752,31 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
       setSavingStatus('Tersimpan Lokal (Offline)');
     };
 
+    const handlePageHide = () => {
+      if (isSubmittedRef.current || isResetRef.current) return;
+      const snap = loadOfflineExamSnapshot(session.id);
+      if (!snap?.dirtyAnswers) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine && typeof navigator.sendBeacon === 'function') {
+        try {
+          const payload = JSON.stringify({
+            sessionId: session.id,
+            answers: answersRef.current,
+            doubtfulAnswers: doubtfulsRef.current,
+            remainingSeconds: remainingSecRef.current,
+            violations: sessionViolationsRef.current,
+          });
+          navigator.sendBeacon('/api/exam/sync', new Blob([payload], { type: 'application/json' }));
+        } catch {
+          // Ignore beacon errors; localStorage cache retains answers
+        }
+      }
+    };
+
     window.addEventListener('focus', handleReactivation);
     document.addEventListener('visibilitychange', handleReactivation);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
       clearInterval(syncInterval);
@@ -754,14 +784,15 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
       document.removeEventListener('visibilitychange', handleReactivation);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('pagehide', handlePageHide);
     };
   }, [syncWithServer, isSubmitted, session.id, flushQueuedOfflineWork]);
 
   // 2b. Automatic Database Synchronization Every 5 Minutes (300.000 ms)
   const performFullDatabaseSync = useCallback(async () => {
-    if (isSubmittedRef.current || autoSubmittingRef.current) return;
+    if (isSubmittedRef.current || autoSubmittingRef.current || isResetRef.current) return;
     setIsAutoSyncingDb(true);
-    setSavingStatus('Sinkronisasi DB...');
+    setSavingStatus('Sinkronisasi DB (5 Mnt)...');
     try {
       await syncExamSessionData(session.id, {
         answers: answersRef.current,
@@ -769,6 +800,13 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
         remainingSeconds: remainingSecRef.current,
         violations: sessionViolationsRef.current,
       });
+      updateOfflineAnswersSnapshot(
+        session.id,
+        answersRef.current,
+        doubtfulsRef.current,
+        remainingSecRef.current,
+        false
+      );
       setLastAutoSyncAt(Date.now());
       setIsOfflineMode(false);
       setHasPendingOfflineSync(false);
@@ -1140,11 +1178,11 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
     };
   }, [config.aiProctoringEnabled, config.aiProctoringIntervalSec, isSubmitted, isLocked, session.id, triggerViolation]);
 
-  // Handle Answer Selection with Durable Offline Fallback
+  // Handle Answer Selection with localStorage-first caching (synced to DB every 5 minutes or on submit)
   const persistAnswerWithOfflineSupport = async (
-    qId: string,
-    val: any,
-    isDoubtful: boolean,
+    _qId: string,
+    _val: any,
+    _isDoubtful: boolean,
     nextAnswersMap: Record<string, any>,
     nextDoubtfulsMap: Record<string, boolean>
   ) => {
@@ -1155,31 +1193,16 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
       remainingSecRef.current,
       true
     );
+    setHasPendingOfflineSync(true);
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setIsOfflineMode(true);
-      setHasPendingOfflineSync(true);
       setSavingStatus('Tersimpan Lokal (Offline)');
       return;
     }
 
-    setSavingStatus('Menyimpan...');
-    try {
-      await saveExamAnswer(session.id, qId, val, isDoubtful);
-      updateOfflineAnswersSnapshot(
-        session.id,
-        nextAnswersMap,
-        nextDoubtfulsMap,
-        remainingSecRef.current,
-        false
-      );
-      setIsOfflineMode(false);
-      setSavingStatus('Tersimpan');
-    } catch {
-      setIsOfflineMode(true);
-      setHasPendingOfflineSync(true);
-      setSavingStatus('Tersimpan Lokal (Offline)');
-    }
+    setIsOfflineMode(false);
+    setSavingStatus('Tersimpan di Perangkat (Sync 5 Mnt)');
   };
 
   const handleSelectOption = async (qId: string, optionId: string) => {
@@ -1759,7 +1782,7 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
       </header>
 
       {/* 5b. REAL-TIME CONNECTION & OFFLINE RESILIENCE BANNER */}
-      {(pendingOfflineSubmit || isOfflineMode || hasPendingOfflineSync) && (
+      {(pendingOfflineSubmit || isOfflineMode || isFlushingOffline || isAutoSyncingDb) && (
         <div
           className={`px-4 py-2 text-xs font-medium border-b ${
             pendingOfflineSubmit
@@ -1781,13 +1804,13 @@ export const ExamRunner: React.FC<ExamRunnerProps> = ({
                   ? 'Jawaban akhir tersimpan aman di perangkat. Menunggu koneksi untuk mengirim otomatis.'
                   : isOfflineMode
                   ? 'Mode Offline — Anda tetap dapat mengerjakan & menandai soal. Jawaban disinkronkan saat tersambung kembali.'
-                  : 'Menyinkronkan jawaban lokal ke server pusat...'}
+                  : 'Menyinkronkan jawaban lokal ke database pusat...'}
               </span>
             </div>
             <button
               type="button"
               disabled={isFlushingOffline}
-              onClick={() => void flushQueuedOfflineWork()}
+              onClick={() => void flushQueuedOfflineWork({ urgentOnly: false })}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-[11px] cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3 h-3 ${isFlushingOffline ? 'animate-spin' : ''}`} />

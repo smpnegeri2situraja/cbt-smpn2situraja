@@ -1,4 +1,4 @@
-import { firebaseConfigMeta } from '../firebase.ts';
+import { supabaseConfigMeta } from '../supabase.ts';
 import type {
   BroadcastMessage,
   ClassRoomGroup,
@@ -35,7 +35,7 @@ export interface CloudMirrorDatabaseData {
 
 const IDB_NAME = 'cbt_cloud_mirror_v1';
 const IDB_STORE = 'snapshots';
-const MIRROR_RECORD_KEY = `${firebaseConfigMeta.projectId || 'default'}:${firebaseConfigMeta.firestoreDatabaseId || 'default'}`;
+const MIRROR_RECORD_KEY = `supabase:${supabaseConfigMeta.projectRef || 'default'}`;
 
 let serverReportedServerless = false;
 let mirrorHydrated = false;

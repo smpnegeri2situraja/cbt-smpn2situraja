@@ -163,7 +163,7 @@ export default function App() {
     return () => stopSync();
   }, []);
 
-  // Listen to configuration or logo updates from AdminDashboard or Cloud Firestore
+  // Listen to configuration or logo updates from AdminDashboard or Supabase Cloud
   useEffect(() => {
     const handleConfigEvent = (e: any) => {
       if (e.detail) {

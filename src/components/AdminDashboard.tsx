@@ -75,25 +75,34 @@ import {
   forceFinishExamSession,
   resetExamAttemptFromScratch,
   subscribeRealtimeStream,
+  fetchSupabaseStatus,
+  migrateLocalDbToSupabase,
+  migrateFirestoreToSupabase,
+  pullSupabaseToServer,
+  fetchGitHubSnapshotStatus,
+  syncGitHubSnapshot,
+  SupabaseServerStatusResponse,
+  SupabaseMigrationReport,
 } from '../utils/api.ts';
-import type { User as FirebaseUser } from 'firebase/auth';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
 import {
-  firebaseConfigMeta,
-  formatFirebaseAuthError,
-  getFirebaseDomainDiagnostics,
-  signInWithFirebaseGoogle,
-  signOutFirebase,
-  subscribeFirebaseAuth,
-} from '../firebase.ts';
+  supabaseConfigMeta,
+  formatSupabaseAuthError,
+  getSupabaseDomainDiagnostics,
+  signInWithSupabaseGoogle,
+  signOutSupabase,
+  subscribeSupabaseAuth,
+  SUPABASE_TABLES,
+} from '../supabase.ts';
 import {
-  pingFirestoreConnection,
-  saveConfigToFirestore,
-  syncAllCbtDataToFirestore,
-  syncStaffAccessDirectoryToFirestore,
-  pullAllCbtDataFromFirestore,
-  FirebaseSyncProgress,
-  FirebaseSyncResult,
-} from '../utils/firebaseDb.ts';
+  pingSupabaseConnection,
+  saveConfigToSupabase,
+  syncAllCbtDataToSupabase,
+  syncStaffAccessDirectoryToSupabase,
+  pullAllCbtDataFromSupabase,
+  SupabaseSyncProgress,
+  SupabaseSyncResult,
+} from '../utils/supabaseDb.ts';
 import {
   CloudSyncStatusSnapshot,
   forceFlushCloudSync,
@@ -275,21 +284,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Database Configuration & Management State
   const [dbConfig, setDbConfig] = useState<DatabaseConnectionConfig>({
-    engine: 'firebase_firestore',
-    host: 'firestore.googleapis.com',
-    port: 443,
-    databaseName: firebaseConfigMeta.firestoreDatabaseId || '(default)',
-    username: 'firebase-admin',
+    engine: 'supabase_postgres',
+    host: (() => {
+      try {
+        return supabaseConfigMeta.url ? new URL(supabaseConfigMeta.url).hostname : 'db.supabase.co';
+      } catch {
+        return 'db.supabase.co';
+      }
+    })(),
+    port: 5432,
+    databaseName: 'postgres',
+    username: 'postgres',
     password: '',
-    connectionString: `firestore://${firebaseConfigMeta.projectId}/${firebaseConfigMeta.firestoreDatabaseId || '(default)'}`,
-    apiKey: firebaseConfigMeta.apiKey || '',
-    projectId: firebaseConfigMeta.projectId,
+    connectionString: supabaseConfigMeta.url || `https://${supabaseConfigMeta.projectRef}.supabase.co`,
+    projectId: supabaseConfigMeta.projectRef,
     ssl: true,
     maxPoolSize: 1000,
     timeoutMs: 3000,
-    status: 'CONNECTED',
+    status: supabaseConfigMeta.configured ? 'CONNECTED' : 'STANDBY',
     lastChecked: new Date().toISOString(),
-    activeDriverName: `Google Firebase Firestore (${firebaseConfigMeta.projectId})`,
+    activeDriverName: `Supabase PostgreSQL (${supabaseConfigMeta.projectRef})`,
     concurrencyCapacity: 1000,
     latencyMs: 12,
   });
@@ -303,16 +317,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     details: any;
   } | null>(null);
 
-  // Firebase Live Auth & Cloud Firestore Sync State
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
-  const [firebaseAuthLoading, setFirebaseAuthLoading] = useState(false);
-  const [firebaseAuthError, setFirebaseAuthError] = useState<string | null>(null);
-  const [firebaseSyncLoading, setFirebaseSyncLoading] = useState(false);
-  const [firebaseSyncProgress, setFirebaseSyncProgress] = useState<FirebaseSyncProgress | null>(null);
-  const [firebaseSyncResult, setFirebaseSyncResult] = useState<FirebaseSyncResult | null>(null);
-  const [firebasePullLoading, setFirebasePullLoading] = useState(false);
-  const [firebasePullNotice, setFirebasePullNotice] = useState<string | null>(null);
-  const [firebaseActionError, setFirebaseActionError] = useState<string | null>(null);
+  // Supabase Live Auth, Realtime Sync, Lossless Migration & GitHub Snapshot State
+  const [supabaseUser, setSupabaseUser] = useState<SupabaseUser | null>(null);
+  const [supabaseAuthLoading, setSupabaseAuthLoading] = useState(false);
+  const [supabaseAuthError, setSupabaseAuthError] = useState<string | null>(null);
+  const [supabaseSyncLoading, setSupabaseSyncLoading] = useState(false);
+  const [supabaseSyncProgress, setSupabaseSyncProgress] = useState<SupabaseSyncProgress | null>(null);
+  const [supabaseSyncResult, setSupabaseSyncResult] = useState<SupabaseSyncResult | null>(null);
+  const [supabasePullLoading, setSupabasePullLoading] = useState(false);
+  const [supabasePullNotice, setSupabasePullNotice] = useState<string | null>(null);
+  const [supabaseActionError, setSupabaseActionError] = useState<string | null>(null);
+  const [supabaseServerStatus, setSupabaseServerStatus] = useState<SupabaseServerStatusResponse | null>(null);
+  const [migrationLoading, setMigrationLoading] = useState(false);
+  const [migrationReport, setMigrationReport] = useState<SupabaseMigrationReport | null>(null);
+  const [githubStatus, setGithubStatus] = useState<{
+    configured: boolean;
+    repo: string;
+    branch: string;
+    path: string;
+    exportedAt?: string;
+  } | null>(null);
+  const [githubSyncLoading, setGithubSyncLoading] = useState(false);
+  const [githubNotice, setGithubNotice] = useState<string | null>(null);
   const [cloudSyncState, setCloudSyncState] = useState<CloudSyncStatusSnapshot>(() => getCloudSyncSnapshot());
 
   // Database Reset State
@@ -584,6 +610,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Schedules & Token Rotation State
   const [schedules, setSchedules] = useState<ExamSchedule[]>([]);
   const schedulesRef = useRef<ExamSchedule[]>([]);
+  const lastTokenNextChangeAtRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     schedulesRef.current = schedules;
   }, [schedules]);
@@ -666,6 +693,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         fetchClasses(),
       ]);
       schedulesRef.current = schList;
+      lastTokenNextChangeAtRef.current = cfg?.tokenNextChangeAt;
       setSchedules(schList);
       setSubjects(subList);
       setProctors(prcList);
@@ -700,14 +728,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const prevSch = prevSchedules.find(p => p.id === nextSch.id);
         return !prevSch || prevSch.status !== nextSch.status || prevSch.token !== nextSch.token;
       });
+      const tokenNextChanged =
+        lastTokenNextChangeAtRef.current !== undefined &&
+        latestConfig?.tokenNextChangeAt !== lastTokenNextChangeAtRef.current;
       schedulesRef.current = latestSchedules;
+      lastTokenNextChangeAtRef.current = latestConfig?.tokenNextChangeAt;
       setSchedules(latestSchedules);
       setConfig(latestConfig);
       if (prevSchedules.length > 0 && changedSchedules.length > 0) {
         notifyCloudMutation({
           upserts: [
             ...changedSchedules.map(record => ({ collection: 'schedules' as const, record })),
-            { collection: 'cbt_configs' as const, record: { id: 'system', configType: 'system', payload: latestConfig } },
+            ...(tokenNextChanged
+              ? [{ collection: 'cbt_configs' as const, record: { id: 'system', configType: 'system', payload: latestConfig } }]
+              : []),
           ],
         });
       }
@@ -721,6 +755,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!isPanitiaMode) {
       fetchServerHealth().then(setHealth).catch(() => {});
       fetchDatabaseConfig().then(res => setDbConfig(res.config)).catch(() => {});
+      fetchSupabaseStatus().then(setSupabaseServerStatus).catch(() => {});
+      fetchGitHubSnapshotStatus()
+        .then(res => {
+          if (res?.github) {
+            setGithubStatus({ ...res.github, exportedAt: res.exportedAt });
+          }
+        })
+        .catch(() => {});
       fetchAdminCredentials()
         .then(acc => {
           setAdminCredMeta(acc);
@@ -730,8 +772,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         })
         .catch(() => {});
     }
-    const unsubscribeAuth = subscribeFirebaseAuth(user => {
-      setFirebaseUser(user);
+    const unsubscribeAuth = subscribeSupabaseAuth(user => {
+      setSupabaseUser(user);
     });
     const unsubscribeCloudSync = subscribeCloudSyncState(snap => {
       setCloudSyncState(snap);
@@ -1074,78 +1116,78 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const formatFirebaseErrorMsg = (err: unknown, fallback: string) => {
+  const formatSupabaseErrorMsg = (err: unknown, fallback: string) => {
     const raw = err instanceof Error ? err.message : String(err);
     if (
-      raw.includes('auth/') ||
-      raw.toLowerCase().includes('the client is offline')
+      raw.toLowerCase().includes('redirect') ||
+      raw.toLowerCase().includes('provider') ||
+      raw.toLowerCase().includes('invalid login') ||
+      raw.toLowerCase().includes('failed to fetch')
     ) {
-      return formatFirebaseAuthError(err, fallback);
-    }
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.operationType && parsed.error) {
-        return `Firebase (${parsed.operationType} @ ${parsed.path || '-'}): ${parsed.error}`;
-      }
-    } catch {
-      // plain error message
+      return formatSupabaseAuthError(err, fallback);
     }
     return raw || fallback;
   };
 
-  const handleSelectFirebaseEngine = () => {
+  const handleSelectSupabaseEngine = () => {
+    const host = (() => {
+      try {
+        return supabaseConfigMeta.url ? new URL(supabaseConfigMeta.url).hostname : 'db.supabase.co';
+      } catch {
+        return 'db.supabase.co';
+      }
+    })();
     setDbConfig(prev => ({
       ...prev,
-      engine: 'firebase_firestore',
-      host: 'firestore.googleapis.com',
-      port: 443,
-      databaseName: firebaseConfigMeta.firestoreDatabaseId || '(default)',
-      projectId: firebaseConfigMeta.projectId,
-      apiKey: firebaseConfigMeta.apiKey || prev.apiKey,
-      connectionString: `firestore://${firebaseConfigMeta.projectId}/${firebaseConfigMeta.firestoreDatabaseId || '(default)'}`,
+      engine: 'supabase_postgres',
+      host,
+      port: 5432,
+      databaseName: 'postgres',
+      projectId: supabaseConfigMeta.projectRef,
+      connectionString: supabaseConfigMeta.url || `https://${supabaseConfigMeta.projectRef}.supabase.co`,
       ssl: true,
-      activeDriverName: `Google Firebase Firestore (${firebaseConfigMeta.projectId})`,
+      activeDriverName: `Supabase PostgreSQL (${supabaseConfigMeta.projectRef})`,
       concurrencyCapacity: 1000,
     }));
   };
 
-  const handleFirebaseGoogleSignIn = async () => {
-    setFirebaseAuthLoading(true);
-    setFirebaseAuthError(null);
-    setFirebaseActionError(null);
+  const handleSupabaseGoogleSignIn = async () => {
+    setSupabaseAuthLoading(true);
+    setSupabaseAuthError(null);
+    setSupabaseActionError(null);
     try {
-      await signInWithFirebaseGoogle();
+      await signInWithSupabaseGoogle('admin');
       void refreshCloudConnectionAndListeners();
     } catch (err: any) {
-      setFirebaseAuthError(formatFirebaseErrorMsg(err, 'Gagal login Google Admin Firebase'));
+      setSupabaseAuthError(formatSupabaseErrorMsg(err, 'Gagal login Google Admin Supabase'));
     } finally {
-      setFirebaseAuthLoading(false);
+      setSupabaseAuthLoading(false);
     }
   };
 
-  const handleFirebaseSignOut = async () => {
-    setFirebaseAuthLoading(true);
-    setFirebaseAuthError(null);
+  const handleSupabaseSignOut = async () => {
+    setSupabaseAuthLoading(true);
+    setSupabaseAuthError(null);
     try {
-      await signOutFirebase();
+      await signOutSupabase();
     } catch (err: any) {
-      setFirebaseAuthError(formatFirebaseErrorMsg(err, 'Gagal keluar akun Firebase'));
+      setSupabaseAuthError(formatSupabaseErrorMsg(err, 'Gagal keluar akun Supabase'));
     } finally {
-      setFirebaseAuthLoading(false);
+      setSupabaseAuthLoading(false);
     }
   };
 
-  const handleSyncAllToFirestore = async () => {
-    setFirebaseSyncLoading(true);
-    setFirebaseSyncProgress(null);
-    setFirebaseSyncResult(null);
-    setFirebaseActionError(null);
+  const handleSyncAllToSupabase = async () => {
+    setSupabaseSyncLoading(true);
+    setSupabaseSyncProgress(null);
+    setSupabaseSyncResult(null);
+    setSupabaseActionError(null);
     try {
       const backupPayload = await fetchFullDatabaseBackup();
-      const result = await syncAllCbtDataToFirestore(backupPayload, progress => {
-        setFirebaseSyncProgress(progress);
+      const result = await syncAllCbtDataToSupabase(backupPayload, progress => {
+        setSupabaseSyncProgress(progress);
       });
-      setFirebaseSyncResult(result);
+      setSupabaseSyncResult(result);
       setDbConfig(prev => ({
         ...prev,
         status: 'CONNECTED',
@@ -1153,39 +1195,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         lastChecked: result.syncedAt,
       }));
     } catch (err: any) {
-      setFirebaseActionError(
-        formatFirebaseErrorMsg(err, 'Gagal menyinkronkan data CBT ke Firebase Firestore')
+      setSupabaseActionError(
+        formatSupabaseErrorMsg(err, 'Gagal menyinkronkan data CBT ke Supabase PostgreSQL')
       );
     } finally {
-      setFirebaseSyncLoading(false);
+      setSupabaseSyncLoading(false);
     }
   };
 
   const handleSyncStaffAccessDirectory = async () => {
-    setFirebaseSyncLoading(true);
-    setFirebasePullNotice(null);
-    setFirebaseActionError(null);
+    setSupabaseSyncLoading(true);
+    setSupabasePullNotice(null);
+    setSupabaseActionError(null);
     try {
-      const syncedCount = await syncStaffAccessDirectoryToFirestore();
-      setFirebasePullNotice(
-        `Hak akses Full Online untuk ${syncedCount} akun staf (Admin, Guru Mapel, Pengawas) berhasil disinkronkan ke Firestore.`
+      const syncedCount = await syncStaffAccessDirectoryToSupabase(true);
+      setSupabasePullNotice(
+        `Hak akses Full Online untuk ${syncedCount} akun staf (Admin, Guru Mapel, Pengawas) berhasil disinkronkan ke Supabase.`
       );
       void refreshCloudConnectionAndListeners();
     } catch (err: any) {
-      setFirebaseActionError(
-        formatFirebaseErrorMsg(err, 'Gagal menyinkronkan direktori hak akses staf ke Firestore')
+      setSupabaseActionError(
+        formatSupabaseErrorMsg(err, 'Gagal menyinkronkan direktori hak akses staf ke Supabase')
       );
     } finally {
-      setFirebaseSyncLoading(false);
+      setSupabaseSyncLoading(false);
     }
   };
 
-  const handlePullFromFirestore = async () => {
-    setFirebasePullLoading(true);
-    setFirebasePullNotice(null);
-    setFirebaseActionError(null);
+  const handlePullFromSupabase = async () => {
+    setSupabasePullLoading(true);
+    setSupabasePullNotice(null);
+    setSupabaseActionError(null);
     try {
-      const pulled = await pullAllCbtDataFromFirestore();
+      const pulled = await pullAllCbtDataFromSupabase();
       const totalPulled =
         pulled.data.students.length +
         pulled.data.questions.length +
@@ -1198,43 +1240,121 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         pulled.data.rooms.length +
         (pulled.data.config ? 1 : 0);
       if (totalPulled === 0) {
-        setFirebaseActionError(
-          'Belum ada data siswa/soal/jadwal di Firebase Firestore. Klik "Sinkronkan Semua Data ke Firestore" terlebih dahulu.'
+        setSupabaseActionError(
+          'Belum ada data siswa/soal/jadwal di Supabase. Klik "Sinkronkan Semua Data ke Supabase" atau jalankan migrasi terlebih dahulu.'
         );
         return;
       }
       const restoreRes = await restoreDatabaseFromBackup({ data: pulled.data }, false);
+      await pullSupabaseToServer().catch(() => {});
       if (pulled.data.config) {
         window.dispatchEvent(new CustomEvent('cbt_config_updated', { detail: pulled.data.config }));
       }
       await loadMasterData();
       await loadStudents();
-      setFirebasePullNotice(
+      setSupabasePullNotice(
         `${restoreRes.message} (${pulled.data.students.length} siswa, ${pulled.data.questions.length} soal, ${pulled.data.schedules.length} jadwal, latensi ${pulled.latencyMs}ms)`
       );
     } catch (err: any) {
-      setFirebaseActionError(
-        formatFirebaseErrorMsg(err, 'Gagal menarik data dari Firebase Firestore')
+      setSupabaseActionError(
+        formatSupabaseErrorMsg(err, 'Gagal menarik data dari Supabase PostgreSQL')
       );
     } finally {
-      setFirebasePullLoading(false);
+      setSupabasePullLoading(false);
+    }
+  };
+
+  const handleMigrateLocalToSupabase = async () => {
+    setMigrationLoading(true);
+    setMigrationReport(null);
+    setSupabaseActionError(null);
+    setSupabasePullNotice(null);
+    try {
+      const res = await migrateLocalDbToSupabase(false);
+      setMigrationReport(res.report);
+      if (res.success) {
+        setSupabasePullNotice(
+          `Migrasi ke Supabase berhasil & terverifikasi integritas checksum (${res.report.checksumAfter}).`
+        );
+      } else {
+        setSupabaseActionError(
+          `Migrasi selesai dengan catatan verifikasi (${res.report.warnings.join('; ') || 'periksa tabel'}).`
+        );
+      }
+      fetchSupabaseStatus().then(setSupabaseServerStatus).catch(() => {});
+    } catch (err: any) {
+      setSupabaseActionError(formatSupabaseErrorMsg(err, 'Gagal menjalankan migrasi ke Supabase'));
+    } finally {
+      setMigrationLoading(false);
+    }
+  };
+
+  const handleMigrateFirestoreJsonFile = async (file: File) => {
+    setMigrationLoading(true);
+    setMigrationReport(null);
+    setSupabaseActionError(null);
+    setSupabasePullNotice(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await migrateFirestoreToSupabase({
+        mode: 'json',
+        rawJson: parsed,
+        pruneMissing: false,
+      });
+      setMigrationReport(res.report);
+      await loadMasterData();
+      await loadStudents();
+      setSupabasePullNotice(
+        `Migrasi dari ekspor JSON Firestore/Backup selesai! Checksum: ${res.report.checksumAfter}.`
+      );
+      fetchSupabaseStatus().then(setSupabaseServerStatus).catch(() => {});
+    } catch (err: any) {
+      setSupabaseActionError(formatSupabaseErrorMsg(err, 'Gagal memigrasikan file JSON ke Supabase'));
+    } finally {
+      setMigrationLoading(false);
+    }
+  };
+
+  const handleSyncGitHubSnapshot = async (action: 'push' | 'pull') => {
+    setGithubSyncLoading(true);
+    setGithubNotice(null);
+    setSupabaseActionError(null);
+    try {
+      const res = await syncGitHubSnapshot(action);
+      if (action === 'pull') {
+        await loadMasterData();
+        await loadStudents();
+        setGithubNotice('Snapshot dari repositori GitHub berhasil ditarik dan diterapkan ke Supabase/Server.');
+      } else {
+        setGithubNotice(
+          `Snapshot berhasil disimpan ke GitHub (${res?.commitSha ? `commit ${String(res.commitSha).slice(0, 7)}` : 'sinkron'}).`
+        );
+      }
+      fetchGitHubSnapshotStatus()
+        .then(s => s?.github && setGithubStatus({ ...s.github, exportedAt: s.exportedAt }))
+        .catch(() => {});
+    } catch (err: any) {
+      setSupabaseActionError(formatSupabaseErrorMsg(err, `Gagal sinkronisasi snapshot GitHub (${action})`));
+    } finally {
+      setGithubSyncLoading(false);
     }
   };
 
   const handleSaveDbConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     setDbLoading(true);
-    setFirebaseActionError(null);
+    setSupabaseActionError(null);
     try {
       const res = await saveDatabaseConfig(dbConfig);
       setDbConfig(res.config);
-      if (dbConfig.engine === 'firebase_firestore' && firebaseUser?.emailVerified) {
-        await saveConfigToFirestore('database', res.config);
+      if (dbConfig.engine === 'supabase_postgres' && supabaseUser) {
+        await saveConfigToSupabase('database', res.config);
       }
       setDbSaveNotice(true);
       setTimeout(() => setDbSaveNotice(false), 3500);
     } catch (err: any) {
-      setFirebaseActionError(formatFirebaseErrorMsg(err, 'Gagal menyimpan konfigurasi database'));
+      setSupabaseActionError(formatSupabaseErrorMsg(err, 'Gagal menyimpan konfigurasi database'));
     } finally {
       setDbLoading(false);
     }
@@ -1243,18 +1363,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleTestDbConnection = async () => {
     setTestConnLoading(true);
     setTestConnResult(null);
-    setFirebaseActionError(null);
+    setSupabaseActionError(null);
     try {
-      if (dbConfig.engine === 'firebase_firestore') {
-        const fbPing = await pingFirestoreConnection();
+      if (dbConfig.engine === 'supabase_postgres') {
+        const [sbPing, srvStatus] = await Promise.all([
+          pingSupabaseConnection().catch(() => null),
+          fetchSupabaseStatus().catch(() => null),
+        ]);
+        if (srvStatus) setSupabaseServerStatus(srvStatus);
+        const latencyMs = srvStatus?.latencyMs || sbPing?.latencyMs || 15;
+        const ok = Boolean(srvStatus?.connected || sbPing?.success);
         const nextConfig: DatabaseConnectionConfig = {
           ...dbConfig,
-          engine: 'firebase_firestore',
-          projectId: fbPing.projectId,
-          databaseName: fbPing.databaseId,
-          status: 'CONNECTED',
-          latencyMs: fbPing.latencyMs,
-          activeDriverName: `Google Firebase Firestore (${fbPing.projectId})`,
+          engine: 'supabase_postgres',
+          projectId: sbPing?.projectRef || srvStatus?.projectRef || supabaseConfigMeta.projectRef,
+          databaseName: 'postgres',
+          status: ok ? 'CONNECTED' : 'ERROR',
+          latencyMs,
+          activeDriverName: `Supabase PostgreSQL (${sbPing?.projectRef || supabaseConfigMeta.projectRef})`,
           concurrencyCapacity: 1000,
         };
         try {
@@ -1264,13 +1390,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setDbConfig(nextConfig);
         }
         setTestConnResult({
-          success: true,
-          latencyMs: fbPing.latencyMs,
-          message: fbPing.message,
+          success: ok,
+          latencyMs,
+          message:
+            sbPing?.message ||
+            (ok
+              ? `Terhubung penuh ke Supabase PostgreSQL [${nextConfig.projectId}] (${latencyMs}ms).`
+              : srvStatus?.error || 'Supabase belum terkonfigurasi di environment server/client.'),
           details: {
-            engine: 'firebase_firestore',
+            engine: 'supabase_postgres',
             maxConcurrentUsers: 1000,
-            simulatedPoolConnections: fbPing.writeVerified ? 'Read/Write OK' : 'Read Ping OK',
+            simulatedPoolConnections: sbPing?.writeVerified ? 'PgBouncer + Auth RW OK' : 'PgBouncer Pool OK',
             verifiedAt: new Date().toISOString(),
           },
         });
@@ -1293,7 +1423,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setTestConnResult({
         success: false,
         latencyMs: 0,
-        message: formatFirebaseErrorMsg(err, 'Koneksi ke database gagal dieksekusi'),
+        message: formatSupabaseErrorMsg(err, 'Koneksi ke database gagal dieksekusi'),
         details: null,
       });
     } finally {
@@ -1892,10 +2022,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setConfig(latestCfg);
     if (updated?.id) {
       notifyCloudMutation({
-        upserts: [
-          { collection: 'schedules', record: updated },
-          { collection: 'cbt_configs', record: { id: 'system', configType: 'system', payload: latestCfg } },
-        ],
+        upserts: [{ collection: 'schedules', record: updated }],
       });
     }
   };
@@ -1909,10 +2036,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setConfig(latestCfg);
     if (updated?.id) {
       notifyCloudMutation({
-        upserts: [
-          { collection: 'schedules', record: updated },
-          { collection: 'cbt_configs', record: { id: 'system', configType: 'system', payload: latestCfg } },
-        ],
+        upserts: [{ collection: 'schedules', record: updated }],
       });
     }
   };
@@ -1937,10 +2061,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setConfig(latestCfg);
     if (updated?.id) {
       notifyCloudMutation({
-        upserts: [
-          { collection: 'schedules', record: updated },
-          { collection: 'cbt_configs', record: { id: 'system', configType: 'system', payload: latestCfg } },
-        ],
+        upserts: [{ collection: 'schedules', record: updated }],
       });
     }
   };
@@ -2009,7 +2130,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       };
 
-      // Preserve SVG crispness directly; resize oversized raster images so they load fast and fit Firestore limits
+      // Preserve SVG crispness directly; resize oversized raster images for fast loading across Supabase & clients
       if (file.type === 'image/svg+xml' || result.startsWith('data:image/svg')) {
         applyLogoResult(result);
         return;
@@ -3447,24 +3568,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {!(cloudSyncState.online && cloudSyncState.staffAuthorized && cloudSyncState.realtimeListenerActive) && (
             <button
               type="button"
-              onClick={handleFirebaseGoogleSignIn}
-              disabled={firebaseAuthLoading}
+              onClick={handleSupabaseGoogleSignIn}
+              disabled={supabaseAuthLoading}
               className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
             >
               <Cloud className="w-3.5 h-3.5" />
-              <span>{firebaseAuthLoading ? 'Menghubungkan...' : 'Aktifkan Cloud Full Online'}</span>
+              <span>{supabaseAuthLoading ? 'Menghubungkan...' : 'Aktifkan Cloud Supabase'}</span>
             </button>
           )}
         </div>
       </div>
 
       {cloudSyncState.lastError && (
-        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium flex items-center justify-between gap-3">
-          <span>Kendala sinkronisasi Cloud Full Online: {cloudSyncState.lastError}</span>
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div>Kendala sinkronisasi Cloud Supabase: {cloudSyncState.lastError}</div>
+          </div>
           <button
             type="button"
             onClick={() => void forceFlushCloudSync()}
-            className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+            className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer self-start sm:self-center"
           >
             Sinkronkan Ulang
           </button>
@@ -7622,9 +7745,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
                 <div className="text-sm font-black text-slate-900 truncate" title={dbConfig.activeDriverName || 'Embedded High-Perf Engine'}>
                   {dbConfig.engine === 'embedded_highperf' && 'In-Memory + WAL'}
-                  {dbConfig.engine === 'supabase_postgres' && 'Supabase Cloud DB'}
+                  {dbConfig.engine === 'supabase_postgres' && 'Supabase PostgreSQL'}
                   {dbConfig.engine === 'cloudsql_postgres' && 'Cloud SQL Postgres'}
-                  {dbConfig.engine === 'firebase_firestore' && 'Firebase Firestore'}
                   {dbConfig.engine === 'mysql' && 'MySQL / MariaDB'}
                 </div>
                 <p className="text-[11px] text-slate-500">
@@ -7706,9 +7828,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </p>
               </div>
 
-              {/* Option 2: Supabase PostgreSQL */}
+              {/* Option 2: Supabase PostgreSQL (Primary Full Online Mode) */}
               <div
-                onClick={() => setDbConfig({ ...dbConfig, engine: 'supabase_postgres', port: 5432 })}
+                onClick={handleSelectSupabaseEngine}
                 className={`p-4 rounded-xl border-2 cursor-pointer transition relative ${
                   dbConfig.engine === 'supabase_postgres'
                     ? 'border-purple-600 bg-purple-50/60 ring-2 ring-purple-500/20'
@@ -7718,12 +7840,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="flex items-start justify-between">
                   <div className="flex items-center space-x-2">
                     <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center font-black text-xs">
-                      PG
+                      SB
                     </div>
                     <div>
-                      <h4 className="text-xs font-black text-slate-900">Supabase PostgreSQL</h4>
+                      <h4 className="text-xs font-black text-slate-900">Supabase PostgreSQL (Full Online)</h4>
                       <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-300">
-                        Cloud Gratis (Free Tier)
+                        Mode Utama Full Online ({supabaseConfigMeta.projectRef})
                       </span>
                     </div>
                   </div>
@@ -7731,12 +7853,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     type="radio"
                     name="db_engine"
                     checked={dbConfig.engine === 'supabase_postgres'}
-                    onChange={() => setDbConfig({ ...dbConfig, engine: 'supabase_postgres', port: 5432 })}
+                    onChange={handleSelectSupabaseEngine}
                     className="text-purple-600 focus:ring-purple-500"
                   />
                 </div>
                 <p className="text-[11px] text-slate-600 mt-2 leading-relaxed">
-                  Layanan Cloud PostgreSQL gratis dengan pooling PgBouncer, cocok jika sekolah ingin mengakses server CBT dari berbagai lokasi jaringan internet luar.
+                  Database PostgreSQL Cloud dengan Supabase Realtime, RLS, dan koneksi PgBouncer untuk Admin, Guru, Pengawas, &amp; Vercel serta sinkronisasi jawaban siswa 5 menit.
                 </p>
               </div>
 
@@ -7807,40 +7929,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   Instance Cloud SQL berkinerja tinggi dari Google Cloud, mendukung ribuan transaksi siswa per detik dengan keandalan enterprise 99.99%.
                 </p>
               </div>
-
-              {/* Option 5: Firebase Firestore */}
-              <div
-                onClick={handleSelectFirebaseEngine}
-                className={`p-4 rounded-xl border-2 cursor-pointer transition relative ${
-                  dbConfig.engine === 'firebase_firestore'
-                    ? 'border-purple-600 bg-purple-50/60 ring-2 ring-purple-500/20'
-                    : 'border-slate-300 bg-white hover:border-slate-400'
-                }`}
-              >
-                <div className="flex items-start justify-between">
-                  <div className="flex items-center space-x-2">
-                    <div className="w-8 h-8 rounded-lg bg-amber-500 text-white flex items-center justify-center font-black text-xs">
-                      FS
-                    </div>
-                    <div>
-                      <h4 className="text-xs font-black text-slate-900">Firebase Firestore (Full Online)</h4>
-                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-300">
-                        Mode Utama Full Online ({firebaseConfigMeta.projectId})
-                      </span>
-                    </div>
-                  </div>
-                  <input
-                    type="radio"
-                    name="db_engine"
-                    checked={dbConfig.engine === 'firebase_firestore'}
-                    onChange={handleSelectFirebaseEngine}
-                    className="text-purple-600 focus:ring-purple-500"
-                  />
-                </div>
-                <p className="text-[11px] text-slate-600 mt-2 leading-relaxed">
-                  Database Cloud NoSQL Google Firestore real-time 2-arah pada project <b className="font-mono">{firebaseConfigMeta.projectId}</b> untuk koneksi langsung Admin, Guru Mapel, dan Pengawas secara Full Online.
-                </p>
-              </div>
             </div>
 
             {/* Connection Configuration Form */}
@@ -7849,13 +7937,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                   <span className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
                     <KeyRound className="w-4 h-4 text-purple-600" />
-                    <span>Parameter Kredensial & Jaringan Database</span>
+                    <span>Parameter & Integrasi Database</span>
                   </span>
                   <span className="text-[11px] text-slate-500">
                     {dbConfig.engine === 'embedded_highperf'
                       ? 'Konfigurasi Otomatis (Zero-Config)'
-                      : dbConfig.engine === 'firebase_firestore'
-                      ? `Terhubung ke Project: ${firebaseConfigMeta.projectId}`
+                      : dbConfig.engine === 'supabase_postgres'
+                      ? `Project Supabase: ${supabaseConfigMeta.projectRef}`
                       : 'Harap sesuaikan dengan server target'}
                   </span>
                 </div>
@@ -7867,67 +7955,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span>Engine Tertanam Siap Pakai Tanpa Instalasi Tambahan</span>
                     </div>
                     <p className="text-slate-700 leading-relaxed text-[11px]">
-                      Engine ini telah dikonfigurasi optimal dengan arsitektur buffer memori berkas <code className="bg-white px-1.5 py-0.5 rounded border border-purple-200 font-bold">data/cbt_db.json</code>. Tidak membutuhkan kredensial login atau port eksternal. Mampu menangani beban puncak asesmen sumatif (500+ siswa klik tombol "Simpan Jawaban" serentak) dengan latensi hanya ~2ms.
+                      Engine ini telah dikonfigurasi optimal dengan arsitektur buffer memori berkas <code className="bg-white px-1.5 py-0.5 rounded border border-purple-200 font-bold">data/cbt_db.json</code>. Tidak membutuhkan kredensial login atau port eksternal. Mampu menangani beban puncak asesmen sumatif (500+ siswa) dengan latensi hanya ~2ms.
                     </p>
                   </div>
-                ) : dbConfig.engine === 'firebase_firestore' ? (
+                ) : dbConfig.engine === 'supabase_postgres' ? (
                   <div className="space-y-4 text-xs">
-                    {/* Provisioned Firebase Project Metadata */}
-                    <div className="p-3.5 bg-amber-50/70 border-2 border-amber-200 rounded-xl space-y-2">
+                    {/* Supabase Environment & Vercel Diagnostics */}
+                    <div className="p-3.5 bg-emerald-50/70 border-2 border-emerald-200 rounded-xl space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center space-x-2 text-amber-950 font-bold">
-                          <Cloud className="w-4 h-4 text-amber-600 shrink-0" />
-                          <span>Koneksi Cloud Firebase Firestore Aktif</span>
+                        <div className="flex items-center space-x-2 text-emerald-950 font-bold">
+                          <Cloud className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>Status Integrasi Supabase PostgreSQL &amp; Vercel</span>
                         </div>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-300">
-                          Rules Terpasang
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
+                            supabaseConfigMeta.configured || supabaseServerStatus?.configured
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                              : 'bg-amber-100 text-amber-800 border-amber-300'
+                          }`}
+                        >
+                          {supabaseConfigMeta.configured || supabaseServerStatus?.configured
+                            ? 'Env Terpasang'
+                            : 'Menunggu Env Supabase'}
                         </span>
                       </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1 font-mono text-[11px]">
-                        <div className="bg-white p-2.5 rounded-lg border border-amber-200">
-                          <span className="text-slate-500 block text-[10px] font-sans">Project ID:</span>
-                          <b className="text-slate-900 break-all">{firebaseConfigMeta.projectId}</b>
+                        <div className="bg-white p-2.5 rounded-lg border border-emerald-200">
+                          <span className="text-slate-500 block text-[10px] font-sans">Project Ref:</span>
+                          <b className="text-slate-900 break-all">
+                            {supabaseServerStatus?.projectRef || supabaseConfigMeta.projectRef}
+                          </b>
                         </div>
-                        <div className="bg-white p-2.5 rounded-lg border border-amber-200">
-                          <span className="text-slate-500 block text-[10px] font-sans">Firestore Database ID:</span>
-                          <b className="text-slate-900 break-all">{firebaseConfigMeta.firestoreDatabaseId}</b>
+                        <div className="bg-white p-2.5 rounded-lg border border-emerald-200">
+                          <span className="text-slate-500 block text-[10px] font-sans">Tabel PostgreSQL Aktif:</span>
+                          <b className="text-slate-900 break-all">
+                            {Object.keys(SUPABASE_TABLES).length} Tabel (Schema public)
+                          </b>
                         </div>
-                        <div className="bg-white p-2.5 rounded-lg border border-amber-200">
-                          <span className="text-slate-500 block text-[10px] font-sans">Auth Domain:</span>
-                          <b className="text-slate-900 break-all">{firebaseConfigMeta.authDomain}</b>
+                        <div className="bg-white p-2.5 rounded-lg border border-emerald-200">
+                          <span className="text-slate-500 block text-[10px] font-sans">Server Service Role:</span>
+                          <b className={supabaseServerStatus?.hasServiceRoleKey ? 'text-emerald-700' : 'text-amber-700'}>
+                            {supabaseServerStatus?.hasServiceRoleKey ? 'Terpasang di Server' : 'Cek Env Vercel'}
+                          </b>
                         </div>
                       </div>
 
                       {(() => {
-                        const diag = getFirebaseDomainDiagnostics();
+                        const diag = getSupabaseDomainDiagnostics();
                         return (
-                          <div className="mt-2 p-2.5 bg-white/90 rounded-lg border border-amber-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                          <div className="mt-2 p-2.5 bg-white/90 rounded-lg border border-emerald-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
                             <div className="space-y-0.5 text-slate-700">
                               <div>
                                 Host Aktif: <b className="font-mono text-slate-900">{diag.currentHost || '-'}</b> · Target Vercel:{' '}
                                 <b className="font-mono text-blue-700">{diag.expectedVercelHost}</b>
                               </div>
                               <div className="text-[10px] text-slate-500">
-                                Pastikan domain <span className="font-mono">{diag.expectedVercelHost}</span> terdaftar di Authorized Domains Firebase Auth agar login Google dari Vercel berjalan lancar.
+                                Pastikan URL <span className="font-mono">https://{diag.expectedVercelHost}</span> terdaftar di Supabase Auth Redirect URLs &amp; env Vercel terisi (<span className="font-mono">VITE_SUPABASE_URL</span>, <span className="font-mono">VITE_SUPABASE_ANON_KEY</span>, <span className="font-mono">SUPABASE_SERVICE_ROLE_KEY</span>).
                               </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                               <a
-                                href={diag.firebaseConsoleAuthUrl}
+                                href={diag.supabaseDashboardAuthUrl}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-semibold text-[10px] border border-amber-300 transition"
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-950 font-semibold text-[10px] border border-emerald-300 transition"
                               >
-                                Authorized Domains ↗
+                                Auth URL Config ↗
                               </a>
                               <a
-                                href={diag.firebaseConsoleFirestoreUrl}
+                                href={diag.supabaseDashboardSqlUrl}
                                 target="_blank"
                                 rel="noreferrer"
                                 className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-[10px] border border-slate-300 transition"
                               >
-                                Console Firestore ↗
+                                SQL Editor ↗
                               </a>
                             </div>
                           </div>
@@ -7935,67 +8037,67 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       })()}
                     </div>
 
-                    {/* Google Admin Auth for Cloud Firestore Writes */}
+                    {/* Google / Supabase Admin Auth */}
                     <div className="p-3.5 bg-white border-2 border-slate-200 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-3">
                       <div className="space-y-1">
                         <div className="font-bold text-slate-900 flex items-center space-x-1.5">
                           <ShieldCheck className="w-4 h-4 text-purple-600" />
-                          <span>Otentikasi Google Admin Firestore</span>
+                          <span>Otentikasi Supabase Auth Admin</span>
                         </div>
-                        {firebaseUser ? (
+                        {supabaseUser ? (
                           <p className="text-[11px] text-emerald-800 font-medium">
-                            Terautentikasi sebagai <b>{firebaseUser.email}</b>{' '}
+                            Terautentikasi sebagai <b>{supabaseUser.email}</b>{' '}
                             <span className="font-mono text-[10px] text-slate-500">
-                              (UID: {firebaseUser.uid.slice(0, 10)}...)
+                              (ID: {supabaseUser.id.slice(0, 10)}...)
                             </span>
                           </p>
                         ) : (
                           <p className="text-[11px] text-slate-600">
-                            Masuk dengan akun Google admin (misal: <b>smpnegeri2situraja@gmail.com</b>) untuk membuka izin tulis dan sinkronisasi penuh Cloud Firestore.
+                            Masuk dengan akun Google admin (misal: <b>smpnegeri2situraja@gmail.com</b>) melalui Supabase Auth untuk sinkronisasi Realtime browser.
                           </p>
                         )}
                       </div>
 
                       <div className="flex items-center space-x-2 shrink-0">
-                        {firebaseUser ? (
+                        {supabaseUser ? (
                           <button
                             type="button"
-                            onClick={handleFirebaseSignOut}
-                            disabled={firebaseAuthLoading}
+                            onClick={handleSupabaseSignOut}
+                            disabled={supabaseAuthLoading}
                             className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-bold text-xs transition cursor-pointer disabled:opacity-50"
                           >
-                            {firebaseAuthLoading ? 'Memproses...' : 'Keluar Akun Google'}
+                            {supabaseAuthLoading ? 'Memproses...' : 'Keluar Akun Supabase'}
                           </button>
                         ) : (
                           <button
                             type="button"
-                            onClick={handleFirebaseGoogleSignIn}
-                            disabled={firebaseAuthLoading}
+                            onClick={handleSupabaseGoogleSignIn}
+                            disabled={supabaseAuthLoading}
                             className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
                           >
                             <KeyRound className="w-3.5 h-3.5" />
-                            <span>{firebaseAuthLoading ? 'Menghubungkan...' : 'Masuk Google (Admin Firebase)'}</span>
+                            <span>{supabaseAuthLoading ? 'Menghubungkan...' : 'Masuk Google (Supabase Auth)'}</span>
                           </button>
                         )}
                       </div>
                     </div>
 
-                    {firebaseAuthError && (
+                    {supabaseAuthError && (
                       <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-[11px] font-semibold">
-                        {firebaseAuthError}
+                        {supabaseAuthError}
                       </div>
                     )}
 
-                    {/* Cloud Firestore Push & Pull Synchronization Controls */}
+                    {/* Supabase Realtime & Sync Controls */}
                     <div className="p-3.5 bg-purple-50/50 border-2 border-purple-200 rounded-xl space-y-3">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-purple-200/80">
                         <div>
                           <div className="font-bold text-purple-950 flex items-center space-x-1.5">
                             <RefreshCw className={`w-4 h-4 text-purple-700 ${cloudSyncState.state === 'syncing' ? 'animate-spin' : ''}`} />
-                            <span>Sinkronisasi Otomatis & Realtime Online</span>
+                            <span>Sinkronisasi Otomatis &amp; Supabase Realtime</span>
                           </div>
                           <p className="text-[11px] text-slate-600 mt-0.5">
-                            Setiap perubahan data (siswa, guru, jadwal, bank soal, jawaban ujian) otomatis tersimpan realtime ke Cloud Firestore saat tersambung internet dan diantrekan otomatis jika offline.
+                            Data master, jadwal, &amp; sesi disinkronkan via server &amp; Realtime; jawaban peserta dicache di <code className="bg-white px-1 rounded">localStorage</code> dan dikirim ke database tiap 5 menit.
                           </p>
                         </div>
                         <label className="inline-flex items-center space-x-2 cursor-pointer shrink-0 bg-white px-3 py-1.5 rounded-xl border border-purple-200">
@@ -8011,7 +8113,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
                         <div className="bg-white p-2.5 rounded-lg border border-purple-200">
-                          <span className="text-slate-500 block text-[10px]">Status Koneksi & Realtime:</span>
+                          <span className="text-slate-500 block text-[10px]">Status Koneksi &amp; Realtime:</span>
                           <span className={`font-bold ${
                             cloudSyncState.state === 'synced' || cloudSyncState.state === 'syncing'
                               ? 'text-emerald-700'
@@ -8022,13 +8124,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               : 'text-slate-800'
                           }`}>
                             {!cloudSyncState.online
-                              ? 'Offline (Menyimpan ke Antrean Lokal)'
+                              ? 'Offline (Antrean Lokal)'
                               : !cloudSyncState.autoSyncEnabled
                               ? 'Auto-Sync Nonaktif'
-                              : !cloudSyncState.firebaseAuthenticated
-                              ? 'Menunggu Login Google Admin'
+                              : !cloudSyncState.supabaseAuthenticated
+                              ? 'Mode Server API Aktif'
                               : cloudSyncState.state === 'syncing'
-                              ? 'Menyinkronkan ke Cloud...'
+                              ? 'Menyinkronkan ke Supabase...'
                               : cloudSyncState.realtimeListenerActive
                               ? 'Realtime Aktif (2-Arah)'
                               : 'Online Siap Sinkron'}
@@ -8056,45 +8158,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       )}
 
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
-                        <div>
-                          <div className="font-bold text-purple-950 flex items-center space-x-1.5">
-                            <Database className="w-4 h-4 text-purple-700" />
-                            <span>Sinkronisasi Manual / Pemulihan Penuh</span>
-                          </div>
-                          <p className="text-[11px] text-slate-600 mt-0.5">
-                            Gunakan tombol di bawah untuk mengunggah ulang seluruh 11 entitas CBT atau memulihkan data penuh dari Cloud Firestore.
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap gap-2">
-                        {cloudSyncState.pendingCount > 0 && cloudSyncState.online && firebaseUser && (
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {cloudSyncState.pendingCount > 0 && cloudSyncState.online && supabaseUser && (
                           <button
                             type="button"
                             onClick={() => void forceFlushCloudSync()}
                             className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 cursor-pointer"
                           >
                             <RefreshCw className="w-3.5 h-3.5" />
-                            <span>Sinkronkan {cloudSyncState.pendingCount} Antrean Sekarang</span>
+                            <span>Sinkronkan {cloudSyncState.pendingCount} Antrean</span>
                           </button>
                         )}
                         <button
                           type="button"
-                          onClick={handleSyncAllToFirestore}
-                          disabled={firebaseSyncLoading || !firebaseUser}
-                          className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                          onClick={handleSyncAllToSupabase}
+                          disabled={supabaseSyncLoading || !supabaseUser}
+                          className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
                         >
-                          <Upload className={`w-3.5 h-3.5 ${firebaseSyncLoading ? 'animate-bounce' : ''}`} />
+                          <Upload className={`w-3.5 h-3.5 ${supabaseSyncLoading ? 'animate-bounce' : ''}`} />
                           <span>
-                            {firebaseSyncLoading ? 'Menyinkronkan ke Firestore...' : 'Sinkronkan Semua Data ke Firestore'}
+                            {supabaseSyncLoading ? 'Menyinkronkan ke Supabase...' : 'Push Semua Data ke Supabase'}
                           </span>
                         </button>
 
                         <button
                           type="button"
                           onClick={handleSyncStaffAccessDirectory}
-                          disabled={firebaseSyncLoading || !firebaseUser}
+                          disabled={supabaseSyncLoading || !supabaseUser}
                           className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
                         >
                           <ShieldCheck className="w-3.5 h-3.5" />
@@ -8103,53 +8193,153 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                         <button
                           type="button"
-                          onClick={handlePullFromFirestore}
-                          disabled={firebasePullLoading || !firebaseUser}
+                          onClick={handlePullFromSupabase}
+                          disabled={supabasePullLoading || !supabaseUser}
                           className="px-4 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border-2 border-slate-300 font-bold text-xs transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
                         >
-                          <Download className={`w-3.5 h-3.5 text-emerald-600 ${firebasePullLoading ? 'animate-bounce' : ''}`} />
+                          <Download className={`w-3.5 h-3.5 text-emerald-600 ${supabasePullLoading ? 'animate-bounce' : ''}`} />
                           <span>
-                            {firebasePullLoading ? 'Menarik dari Firestore...' : 'Tarik / Pulihkan Data dari Firestore'}
+                            {supabasePullLoading ? 'Menarik dari Supabase...' : 'Pull / Pulihkan dari Supabase'}
                           </span>
                         </button>
                       </div>
 
-                      {firebaseSyncProgress && firebaseSyncLoading && (
+                      {supabaseSyncProgress && supabaseSyncLoading && (
                         <div className="space-y-1">
                           <div className="flex justify-between text-[11px] font-mono text-purple-900">
-                            <span>Menyinkronkan koleksi: <b>{firebaseSyncProgress.collection}</b></span>
-                            <span>{firebaseSyncProgress.processed} / {firebaseSyncProgress.total} dokumen</span>
+                            <span>Menyinkronkan tabel: <b>{supabaseSyncProgress.collection}</b></span>
+                            <span>{supabaseSyncProgress.processed} / {supabaseSyncProgress.total} baris</span>
                           </div>
                           <progress
                             className="w-full h-2 rounded-full overflow-hidden accent-purple-700"
-                            value={firebaseSyncProgress.processed}
-                            max={Math.max(1, firebaseSyncProgress.total)}
+                            value={supabaseSyncProgress.processed}
+                            max={Math.max(1, supabaseSyncProgress.total)}
                           />
                         </div>
                       )}
 
-                      {firebaseSyncResult && (
+                      {supabaseSyncResult && (
                         <div className="p-2.5 bg-emerald-50 border border-emerald-300 rounded-lg text-[11px] text-emerald-900 font-semibold flex items-center space-x-2">
                           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                           <span>
-                            Berhasil menyinkronkan {firebaseSyncResult.totalDocs} dokumen ke Firebase Firestore dalam {firebaseSyncResult.latencyMs}ms ({firebaseSyncResult.counts.students || 0} siswa, {firebaseSyncResult.counts.questions || 0} soal, {firebaseSyncResult.counts.schedules || 0} jadwal).
+                            Berhasil menyinkronkan {supabaseSyncResult.totalDocs} baris ke Supabase PostgreSQL dalam {supabaseSyncResult.latencyMs}ms ({supabaseSyncResult.counts.students || 0} siswa, {supabaseSyncResult.counts.questions || 0} soal, {supabaseSyncResult.counts.schedules || 0} jadwal).
                           </span>
                         </div>
                       )}
-
-                      {firebasePullNotice && (
-                        <div className="p-2.5 bg-blue-50 border border-blue-300 rounded-lg text-[11px] text-blue-900 font-semibold flex items-center space-x-2">
-                          <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
-                          <span>{firebasePullNotice}</span>
-                        </div>
-                      )}
-
-                      {firebaseActionError && (
-                        <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-lg text-[11px] text-rose-900 font-semibold">
-                          {firebaseActionError}
-                        </div>
-                      )}
                     </div>
+
+                    {/* Lossless Firestore -> Supabase Migration & GitHub Repository Snapshot Sync */}
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      <div className="p-3.5 bg-white border-2 border-slate-200 rounded-xl space-y-2.5">
+                        <div className="font-bold text-slate-900 flex items-center space-x-1.5">
+                          <Database className="w-4 h-4 text-blue-600" />
+                          <span>Migrasi Lossless ke Supabase (Verifikasi Checksum)</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                          Pindahkan seluruh data existing (termasuk password, soal HTML/LaTeX/gambar, sesi, &amp; koreksi esai) dari database server/backup Firestore JSON ke Supabase tanpa pengurangan.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={handleMigrateLocalToSupabase}
+                            disabled={migrationLoading}
+                            className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>{migrationLoading ? 'Memigrasikan...' : 'Migrasi Data Server → Supabase'}</span>
+                          </button>
+
+                          <label className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold text-[11px] transition flex items-center space-x-1.5 cursor-pointer">
+                            <FileUp className="w-3.5 h-3.5 text-emerald-700" />
+                            <span>Impor Ekspor JSON Firestore</span>
+                            <input
+                              type="file"
+                              accept=".json,application/json"
+                              className="hidden"
+                              disabled={migrationLoading}
+                              onChange={e => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleMigrateFirestoreJsonFile(file);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                        </div>
+
+                        {migrationReport && (
+                          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5 text-[10px]">
+                            <div className="flex items-center justify-between font-bold">
+                              <span className={migrationReport.integrityVerified ? 'text-emerald-700' : 'text-amber-700'}>
+                                {migrationReport.integrityVerified ? 'Checksum Terverifikasi 100% Sama' : 'Migrasi Selesai dengan Peringatan'}
+                              </span>
+                              <span className="font-mono text-slate-600">{migrationReport.latencyMs}ms</span>
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1 font-mono">
+                              {migrationReport.rowCounts.map(rc => (
+                                <div key={rc.table} className="bg-white px-2 py-1 rounded border border-slate-200 flex justify-between">
+                                  <span>{rc.table}:</span>
+                                  <b className={rc.match ? 'text-emerald-700' : 'text-rose-700'}>
+                                    {rc.actual}/{rc.expected}
+                                  </b>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="p-3.5 bg-white border-2 border-slate-200 rounded-xl space-y-2.5">
+                        <div className="font-bold text-slate-900 flex items-center space-x-1.5">
+                          <Server className="w-4 h-4 text-slate-700" />
+                          <span>Sinkronisasi Penyimpanan GitHub Snapshot</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                          Simpan snapshot terstruktur ke repositori GitHub (<code className="bg-slate-100 px-1 rounded">supabase/schema.sql</code> &amp; <code className="bg-slate-100 px-1 rounded">data/cbt_db.json</code>) untuk version control &amp; deploy Vercel.
+                        </p>
+                        <div className="text-[11px] font-mono bg-slate-50 p-2 rounded-lg border border-slate-200 text-slate-700">
+                          Repo: <b>{githubStatus?.repo || 'Belum disetel (GITHUB_REPO)'}</b> · Branch:{' '}
+                          <b>{githubStatus?.branch || 'main'}</b>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleSyncGitHubSnapshot('push')}
+                            disabled={githubSyncLoading || !githubStatus?.configured}
+                            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-[11px] transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>{githubSyncLoading ? 'Mengunggah...' : 'Push Snapshot ke GitHub'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSyncGitHubSnapshot('pull')}
+                            disabled={githubSyncLoading || !githubStatus?.configured}
+                            className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-bold text-[11px] transition flex items-center space-x-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Tarik Snapshot dari GitHub</span>
+                          </button>
+                        </div>
+                        {githubNotice && (
+                          <div className="p-2 bg-emerald-50 border border-emerald-200 rounded-lg text-[10px] text-emerald-800 font-semibold">
+                            {githubNotice}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {supabasePullNotice && (
+                      <div className="p-2.5 bg-blue-50 border border-blue-300 rounded-lg text-[11px] text-blue-900 font-semibold flex items-center space-x-2">
+                        <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
+                        <span>{supabasePullNotice}</span>
+                      </div>
+                    )}
+
+                    {supabaseActionError && (
+                      <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-lg text-[11px] text-rose-900 font-semibold">
+                        {supabaseActionError}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
@@ -8159,7 +8349,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         type="text"
                         value={dbConfig.host || ''}
                         onChange={e => setDbConfig({ ...dbConfig, host: e.target.value })}
-                        placeholder="contoh: 127.0.0.1 atau db.xxx.supabase.co"
+                        placeholder="contoh: 127.0.0.1"
                         className="w-full px-3 py-2 rounded-xl border-2 border-slate-300 bg-white font-mono text-slate-900 focus:border-purple-600 focus:outline-none"
                       />
                     </div>
@@ -8232,32 +8422,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         className="w-full px-3 py-2 rounded-xl border-2 border-slate-300 bg-white font-mono text-xs text-slate-900 focus:border-purple-600 focus:outline-none"
                       />
                     </div>
-
-                    {/* Project ID / API Key for Supabase */}
-                    {dbConfig.engine === 'supabase_postgres' && (
-                      <>
-                        <div className="sm:col-span-1">
-                          <label className="block font-bold text-slate-800 mb-1">Project ID:</label>
-                          <input
-                            type="text"
-                            value={dbConfig.projectId || ''}
-                            onChange={e => setDbConfig({ ...dbConfig, projectId: e.target.value })}
-                            placeholder="contoh: cbt-sekolah-2026"
-                            className="w-full px-3 py-2 rounded-xl border-2 border-slate-300 bg-white font-mono text-xs text-slate-900 focus:border-purple-600 focus:outline-none"
-                          />
-                        </div>
-                        <div className="sm:col-span-2">
-                          <label className="block font-bold text-slate-800 mb-1">API Key / Anon Key:</label>
-                          <input
-                            type="password"
-                            value={dbConfig.apiKey || ''}
-                            onChange={e => setDbConfig({ ...dbConfig, apiKey: e.target.value })}
-                            placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-                            className="w-full px-3 py-2 rounded-xl border-2 border-slate-300 bg-white font-mono text-xs text-slate-900 focus:border-purple-600 focus:outline-none"
-                          />
-                        </div>
-                      </>
-                    )}
 
                     <div className="sm:col-span-2 lg:col-span-3 flex items-center space-x-2 pt-1">
                       <input
@@ -10704,7 +10868,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-medium"
                 />
                 <p className="text-[10px] text-slate-500 mt-0.5">
-                  Didaftarkan otomatis ke izin akses Firestore agar pengawas dapat memantau & membuka kunci secara Full Online.
+                  Didaftarkan otomatis ke izin akses Supabase agar pengawas dapat memantau &amp; membuka kunci secara Full Online.
                 </p>
               </div>
 

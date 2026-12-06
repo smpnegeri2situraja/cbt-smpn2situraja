@@ -1,18 +1,20 @@
 import React, { useState, useEffect } from 'react';
-import type { User as FirebaseUser } from 'firebase/auth';
+import type { Session as SupabaseSession } from '@supabase/supabase-js';
 import { SystemConfig } from '../types/cbt.ts';
 import { loginUser, loginStaffWithGoogle, LoginResponse } from '../utils/api.ts';
 import {
-  consumeFirebaseRedirectResult,
-  formatFirebaseAuthError,
-  signInWithFirebaseGoogle,
-  signOutFirebase,
-} from '../firebase.ts';
+  formatSupabaseAuthError,
+  getCurrentSupabaseSession,
+  isSupabaseUserEmailVerified,
+  signInWithSupabaseGoogle,
+  signOutSupabase,
+  subscribeSupabaseAuth,
+} from '../supabase.ts';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
-  pullAllCbtDataFromFirestore,
-  resolveCurrentFirebaseStaffAccess,
-} from '../utils/firebaseDb.ts';
+  pullAllCbtDataFromSupabase,
+  resolveCurrentSupabaseStaffAccess,
+} from '../utils/supabaseDb.ts';
 import { refreshCloudConnectionAndListeners, pullAndMergeAuthorizedCloudData } from '../utils/cloudSync.ts';
 import { DEFAULT_SCHOOL_LOGO } from '../utils/defaultLogos.ts';
 import {
@@ -162,44 +164,54 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
     }
   };
 
-  const completeFirebaseStaffLogin = async (fbUser: FirebaseUser) => {
-    if (!fbUser || !fbUser.emailVerified) {
-      await signOutFirebase().catch(() => {});
-      setErrorMsg('Akun Google belum terverifikasi. Gunakan akun Google aktif yang valid.');
+  const completeSupabaseStaffLogin = async (sbSession: SupabaseSession, targetRoleOverride?: LoginTabRole) => {
+    const sbUser = sbSession?.user;
+    if (!sbUser || !isSupabaseUserEmailVerified(sbUser)) {
+      await signOutSupabase().catch(() => {});
+      setErrorMsg('Akun Google Supabase belum terverifikasi. Gunakan akun Google aktif yang valid.');
       return;
     }
 
+    const effectiveRole = targetRoleOverride || selectedRole;
+    if (targetRoleOverride && targetRoleOverride !== selectedRole) {
+      setSelectedRole(targetRoleOverride);
+    }
+
     await pullAndMergeAuthorizedCloudData();
-    const idToken = await fbUser.getIdToken();
+    const accessToken = sbSession.access_token;
 
     let res: LoginResponse | null = null;
     let backendError: any = null;
     try {
-      res = await loginStaffWithGoogle(selectedRole, idToken);
+      res = await loginStaffWithGoogle(effectiveRole, accessToken);
     } catch (err) {
       backendError = err;
     }
 
-    // Fallback direct Firestore role verification when running on stateless/cold serverless hosts
+    // Fallback direct Supabase role verification when running on stateless/cold serverless hosts
     if (!res || !res.user) {
-      const access = await resolveCurrentFirebaseStaffAccess().catch(() => null);
-      const emailLower = (fbUser.email || '').trim().toLowerCase();
+      const access = await resolveCurrentSupabaseStaffAccess().catch(() => null);
+      const emailLower = (sbUser.email || '').trim().toLowerCase();
+      const displayName =
+        (sbUser.user_metadata?.full_name as string | undefined) ||
+        (sbUser.user_metadata?.name as string | undefined) ||
+        emailLower;
       if (access?.authenticated) {
-        if (selectedRole === 'admin' && (access.isAdmin || emailLower === BOOTSTRAPPED_ADMIN_EMAIL)) {
+        if (effectiveRole === 'admin' && (access.isAdmin || emailLower === BOOTSTRAPPED_ADMIN_EMAIL)) {
           res = {
             success: true,
             role: 'admin',
             allowedRoles: ['admin', 'guru', 'pengawas'],
             user: {
               id: 'adm-1',
-              name: fbUser.displayName || 'Administrator CBT',
+              name: displayName || 'Administrator CBT',
               username: 'admin',
               email: emailLower,
               role: 'admin',
             },
           };
-        } else if (selectedRole === 'guru' && (access.isTeacher || access.isPanitia || access.isAdmin)) {
-          const pulled = await pullAllCbtDataFromFirestore().catch(() => null);
+        } else if (effectiveRole === 'guru' && (access.isTeacher || access.isPanitia || access.isAdmin)) {
+          const pulled = await pullAllCbtDataFromSupabase().catch(() => null);
           const matchedTeacher = pulled?.data?.teachers?.find(
             t => (t.email || '').trim().toLowerCase() === emailLower
           );
@@ -209,17 +221,17 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
             role: 'guru',
             allowedRoles: isPanitia ? ['guru', 'panitia', 'pengawas'] : ['guru'],
             user: matchedTeacher || {
-              id: fbUser.uid,
+              id: sbUser.id,
               nip: '-',
-              name: fbUser.displayName || emailLower,
+              name: displayName,
               subject: 'Umum',
               email: emailLower,
               status: 'Aktif',
               isPanitia,
             },
           };
-        } else if (selectedRole === 'pengawas' && (access.isProctor || access.isPanitia || access.isAdmin)) {
-          const pulled = await pullAllCbtDataFromFirestore().catch(() => null);
+        } else if (effectiveRole === 'pengawas' && (access.isProctor || access.isPanitia || access.isAdmin)) {
+          const pulled = await pullAllCbtDataFromSupabase().catch(() => null);
           const matchedProctor = pulled?.data?.proctors?.find(
             p => (p.email || '').trim().toLowerCase() === emailLower
           );
@@ -228,8 +240,8 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
             role: 'pengawas',
             allowedRoles: ['pengawas'],
             user: matchedProctor || {
-              id: fbUser.uid,
-              name: fbUser.displayName || emailLower,
+              id: sbUser.id,
+              name: displayName,
               roomName: 'Semua Ruangan',
               code: 'ALL',
               email: emailLower,
@@ -241,7 +253,7 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
     }
 
     if (!res || !res.user) {
-      await signOutFirebase().catch(() => {});
+      await signOutSupabase().catch(() => {});
       setErrorMsg(
         backendError?.message ||
           'Autentikasi Google gagal. Email Anda belum terdaftar pada peran ini.'
@@ -251,37 +263,56 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
 
     void refreshCloudConnectionAndListeners();
 
-    const staffAllowed = (res.allowedRoles || [selectedRole]).filter(
+    const staffAllowed = (res.allowedRoles || [effectiveRole]).filter(
       (r): r is StaffRole => r === 'admin' || r === 'guru' || r === 'pengawas' || r === 'panitia'
     );
 
     onLoginSuccess({
-      role: (res.role as StaffRole) || selectedRole,
-      allowedRoles: staffAllowed.length > 0 ? staffAllowed : [selectedRole],
-      token: res.token,
+      role: (res.role as StaffRole) || effectiveRole,
+      allowedRoles: staffAllowed.length > 0 ? staffAllowed : [effectiveRole],
+      token: res.token || accessToken,
       user: res.user,
     });
   };
 
   useEffect(() => {
     let active = true;
-    consumeFirebaseRedirectResult()
-      .then(async fbUser => {
-        if (!active || !fbUser) return;
-        setGoogleLoading(true);
-        try {
-          await completeFirebaseStaffLogin(fbUser);
-        } catch (err) {
-          if (active) {
-            setErrorMsg(formatFirebaseAuthError(err));
-          }
-        } finally {
-          if (active) setGoogleLoading(false);
+    const consumePendingOAuth = async (sbSession: SupabaseSession | null) => {
+      if (!active || !sbSession) return;
+      let pendingRole: LoginTabRole | undefined;
+      try {
+        const stored = window.sessionStorage.getItem('cbt_pending_oauth_role');
+        if (stored === 'admin' || stored === 'guru' || stored === 'pengawas') {
+          pendingRole = stored;
         }
+        window.sessionStorage.removeItem('cbt_pending_oauth_role');
+      } catch {}
+      if (!pendingRole) return;
+      setGoogleLoading(true);
+      try {
+        await completeSupabaseStaffLogin(sbSession, pendingRole);
+      } catch (err) {
+        if (active) {
+          setErrorMsg(formatSupabaseAuthError(err));
+        }
+      } finally {
+        if (active) setGoogleLoading(false);
+      }
+    };
+
+    getCurrentSupabaseSession()
+      .then(sess => {
+        if (sess) void consumePendingOAuth(sess);
       })
       .catch(() => {});
+
+    const unsub = subscribeSupabaseAuth((_u, sess) => {
+      if (sess) void consumePendingOAuth(sess);
+    });
+
     return () => {
       active = false;
+      unsub();
     };
   }, []);
 
@@ -289,17 +320,20 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
     setGoogleLoading(true);
     setErrorMsg('');
     try {
-      const fbUser = await signInWithFirebaseGoogle();
-      await completeFirebaseStaffLogin(fbUser);
+      const existingSession = await getCurrentSupabaseSession().catch(() => null);
+      if (existingSession && isSupabaseUserEmailVerified(existingSession.user)) {
+        await completeSupabaseStaffLogin(existingSession, selectedRole);
+        return;
+      }
+      await signInWithSupabaseGoogle(selectedRole);
     } catch (err: any) {
-      await signOutFirebase().catch(() => {});
+      await signOutSupabase().catch(() => {});
       setErrorMsg(
-        formatFirebaseAuthError(
+        formatSupabaseAuthError(
           err,
           'Login Google gagal. Pastikan email Google sudah didaftarkan oleh Administrator pada data akun staf.'
         )
       );
-    } finally {
       setGoogleLoading(false);
     }
   };
@@ -555,7 +589,7 @@ export const StaffLoginPage: React.FC<StaffLoginPageProps> = ({
                 )}
               </button>
               <p className="text-[11px] text-slate-500 text-center leading-relaxed">
-                Login dengan Google langsung mengaktifkan sinkronisasi database 2-arah ke Cloud Firestore sesuai email terdaftar.
+                Login dengan Google langsung mengaktifkan sinkronisasi database 2-arah ke Supabase PostgreSQL sesuai email terdaftar.
               </p>
             </form>
 

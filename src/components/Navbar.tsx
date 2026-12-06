@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { SystemConfig } from '../types/cbt.ts';
 import { StaffRole } from './StaffLoginPage.tsx';
 import { fetchServerTime } from '../utils/api.ts';
-import { signInWithFirebaseGoogle } from '../firebase.ts';
+import { signInWithSupabaseGoogle } from '../supabase.ts';
 import {
   CloudSyncStatusSnapshot,
   getCloudSyncSnapshot,
@@ -141,14 +141,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <CloudOff className="w-3.5 h-3.5 text-amber-600" />
                 <span className="tabular-nums">Offline ({cloudStatus.pendingCount})</span>
               </span>
-            ) : !cloudStatus.firebaseAuthenticated || cloudStatus.state === 'awaiting_auth' || cloudStatus.state === 'unauthorized' ? (
+            ) : !cloudStatus.supabaseAuthenticated || cloudStatus.state === 'awaiting_auth' || cloudStatus.state === 'unauthorized' ? (
               <button
                 type="button"
                 disabled={connectingCloud}
                 onClick={async () => {
                   setConnectingCloud(true);
                   try {
-                    await signInWithFirebaseGoogle();
+                    await signInWithSupabaseGoogle();
                     await refreshCloudConnectionAndListeners();
                   } catch {
                     // Notice shown inside workspace banner
@@ -159,8 +159,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-xl text-[11px] font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
                 title={
                   cloudStatus.state === 'unauthorized'
-                    ? 'Email Google ini belum terdaftar sebagai Admin/Guru/Pengawas. Klik untuk ganti akun.'
-                    : 'Aktifkan koneksi database Full Online Google Cloud Firestore'
+                    ? 'Email akun ini belum terdaftar sebagai Admin/Guru/Pengawas. Klik untuk ganti akun.'
+                    : 'Aktifkan koneksi database Full Online Supabase PostgreSQL'
                 }
               >
                 <Cloud className="w-3.5 h-3.5 text-blue-600" />
@@ -175,7 +175,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             ) : cloudStatus.state === 'syncing' ? (
               <span
                 className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-xl text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 whitespace-nowrap"
-                title={`Menyinkronkan data Full Online (${cloudStatus.firebaseEmail || ''})`}
+                title={`Menyinkronkan data Full Online (${cloudStatus.supabaseEmail || ''})`}
               >
                 <RefreshCw className="w-3.5 h-3.5 text-indigo-600 animate-spin" />
                 <span className="hidden md:inline">Sinkron</span>
@@ -193,7 +193,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             ) : (
               <span
                 className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-xl text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap"
-                title={`Terhubung Full Online ke Firestore (${cloudStatus.firebaseEmail || 'Cloud'})`}
+                title={`Terhubung Full Online ke Supabase (${cloudStatus.supabaseEmail || 'Cloud'})`}
               >
                 <Cloud className="w-3.5 h-3.5 text-emerald-600" />
                 <span className="hidden md:inline">

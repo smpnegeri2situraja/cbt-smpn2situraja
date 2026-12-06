@@ -76,7 +76,7 @@ import {
   Cloud,
   CloudOff,
 } from 'lucide-react';
-import { signInWithFirebaseGoogle } from '../firebase.ts';
+import { signInWithSupabaseGoogle } from '../supabase.ts';
 import {
   CloudSyncStatusSnapshot,
   forceFlushCloudSync,
@@ -1167,13 +1167,13 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
     setCloudConnecting(true);
     setCloudConnectError(null);
     try {
-      await signInWithFirebaseGoogle();
+      await signInWithSupabaseGoogle('guru');
       await refreshCloudConnectionAndListeners();
       if (cloudSyncState.pendingCount > 0) {
         await forceFlushCloudSync();
       }
     } catch (err: any) {
-      setCloudConnectError(err?.message || 'Gagal menghubungkan akun Google Cloud Firestore.');
+      setCloudConnectError(err?.message || 'Gagal menghubungkan akun Google Supabase.');
     } finally {
       setCloudConnecting(false);
     }
@@ -1773,7 +1773,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
             {cloudSyncState.online && cloudSyncState.staffAuthorized && cloudSyncState.realtimeListenerActive ? (
               <span
                 className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-700 whitespace-nowrap"
-                title={`Full Online Cloud Aktif (${cloudSyncState.firebaseEmail || ''})`}
+                title={`Full Online Supabase Aktif (${cloudSyncState.supabaseEmail || ''})`}
               >
                 <Cloud className="w-3.5 h-3.5 text-emerald-600" />
                 <span>Full Online{cloudSyncState.pendingCount > 0 ? ` (${cloudSyncState.pendingCount})` : ''}</span>
@@ -1786,12 +1786,12 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
                 className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-xs font-semibold text-white transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
                 title={
                   teacher.email
-                    ? `Hubungkan Google Cloud dengan email terdaftar: ${teacher.email}`
-                    : 'Hubungkan akun Google agar bank soal & nilai langsung tersimpan Full Online'
+                    ? `Hubungkan Supabase dengan email terdaftar: ${teacher.email}`
+                    : 'Hubungkan akun Google agar bank soal & nilai langsung tersimpan Full Online ke Supabase'
                 }
               >
                 <Cloud className="w-3.5 h-3.5" />
-                <span>{cloudConnecting ? 'Menghubungkan...' : 'Hubungkan Google Cloud'}</span>
+                <span>{cloudConnecting ? 'Menghubungkan...' : 'Hubungkan Supabase'}</span>
               </button>
             )}
 
@@ -1829,7 +1829,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
           </div>
         </div>
 
-        {(cloudConnectError || cloudSyncState.lastError || (!cloudSyncState.firebaseAuthenticated && cloudSyncState.online)) && (
+        {(cloudConnectError || cloudSyncState.lastError || (!cloudSyncState.supabaseAuthenticated && cloudSyncState.online)) && (
           <div className={`px-4 py-2.5 rounded-2xl border text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
             cloudConnectError || cloudSyncState.lastError
               ? 'bg-rose-50 border-rose-200 text-rose-800'
@@ -1844,10 +1844,10 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
               <span>
                 {cloudConnectError ||
                   cloudSyncState.lastError ||
-                  `Mode Full Online menunggu koneksi akun Google Guru${teacher.email ? ` (${teacher.email})` : ''} agar perubahan soal & koreksi esai tersinkron langsung ke Firestore.`}
+                  `Mode Full Online menunggu koneksi akun Google Guru${teacher.email ? ` (${teacher.email})` : ''} agar perubahan soal & koreksi esai tersinkron langsung ke Supabase.`}
               </span>
             </div>
-            {!cloudSyncState.firebaseAuthenticated && (
+            {!cloudSyncState.supabaseAuthenticated && (
               <button
                 type="button"
                 disabled={cloudConnecting}

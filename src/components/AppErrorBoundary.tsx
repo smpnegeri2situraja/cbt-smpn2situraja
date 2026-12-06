@@ -1,15 +1,15 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 
-interface FirebaseErrorBoundaryState {
+interface AppErrorBoundaryState {
   hasError: boolean;
   message: string;
   details: string | null;
 }
 
-export class FirebaseErrorBoundary extends React.Component<
+export class AppErrorBoundary extends React.Component<
   { children: React.ReactNode },
-  FirebaseErrorBoundaryState
+  AppErrorBoundaryState
 > {
   constructor(props: { children: React.ReactNode }) {
     super(props);
@@ -20,19 +20,9 @@ export class FirebaseErrorBoundary extends React.Component<
     };
   }
 
-  static getDerivedStateFromError(error: Error): FirebaseErrorBoundaryState {
-    let message = error?.message || 'Terjadi kesalahan pada koneksi database Firebase.';
-    let details: string | null = null;
-
-    try {
-      const parsed = JSON.parse(message);
-      if (parsed && parsed.operationType && parsed.error) {
-        message = `Operasi Firebase (${parsed.operationType}) gagal pada path "${parsed.path || '-'}": ${parsed.error}`;
-        details = JSON.stringify(parsed, null, 2);
-      }
-    } catch {
-      // Not a JSON FirestoreErrorInfo string
-    }
+  static getDerivedStateFromError(error: Error): AppErrorBoundaryState {
+    const message = error?.message || 'Terjadi kesalahan tak terduga pada layanan aplikasi.';
+    const details = error?.stack ? error.stack.split('\n').slice(0, 6).join('\n') : null;
 
     return {
       hasError: true,
@@ -42,7 +32,7 @@ export class FirebaseErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
-    console.error('FirebaseErrorBoundary caught error:', error, errorInfo);
+    console.error('AppErrorBoundary caught error:', error, errorInfo);
   }
 
   render() {
@@ -56,10 +46,10 @@ export class FirebaseErrorBoundary extends React.Component<
               </div>
               <div>
                 <h2 className="text-base font-black text-slate-900">
-                  Gangguan Layanan Aplikasi / Firebase
+                  Gangguan Layanan Aplikasi CBT
                 </h2>
                 <p className="text-xs text-slate-600">
-                  Sistem menangkap galat saat mengakses data.
+                  Sistem menangkap galat saat memproses data atau tampilan.
                 </p>
               </div>
             </div>
@@ -77,7 +67,7 @@ export class FirebaseErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => this.setState({ hasError: false, message: '', details: null })}
-              className="w-full py-2.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
+              className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center space-x-2 cursor-pointer"
             >
               <RefreshCw className="w-4 h-4" />
               <span>Muat Ulang Tampilan</span>

@@ -1,143 +1,55 @@
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
 import { Router } from 'express';
-import type { Request, Response } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import type { GoogleGenAI } from '@google/genai';
 import { dbInstance } from './db.ts';
 import type { Student, Teacher, Question, ExamSchedule, QuestionType, CognitiveLevel, BroadcastMessage } from '../types/cbt.ts';
 import { DEFAULT_DINAS_LOGO, DEFAULT_SCHOOL_LOGO } from '../utils/defaultLogos.ts';
+import {
+  getSupabaseServerClient,
+  getSupabaseServerMeta,
+  isSupabaseServerConfigured,
+  loadSnapshotFromSupabase,
+  migrateSnapshotToSupabaseWithVerification,
+  pingSupabaseServer,
+  SUPABASE_TABLES,
+  verifySupabaseAccessToken,
+} from './supabaseStore.ts';
+import {
+  normalizeCanonicalSnapshot,
+  pullSnapshotFromFirestoreRest,
+} from '../utils/firestoreMigration.ts';
+import { sanitizeEmailId } from '../utils/supabaseDb.ts';
 
-const ROUTES_DIR = path.dirname(fileURLToPath(import.meta.url));
-
-function readFirebaseServerConfig(): {
-  apiKey: string | null;
-  projectId: string | null;
-  firestoreDatabaseId: string;
-} {
-  const candidates = [
-    path.resolve(process.cwd(), 'firebase-applet-config.json'),
-    path.resolve(ROUTES_DIR, '../../firebase-applet-config.json'),
-  ];
-  for (const cfgPath of candidates) {
-    try {
-      if (fs.existsSync(cfgPath)) {
-        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-        if (parsed?.apiKey && parsed?.projectId) {
-          return {
-            apiKey: String(parsed.apiKey),
-            projectId: String(parsed.projectId),
-            firestoreDatabaseId: String(parsed.firestoreDatabaseId || '(default)'),
-          };
-        }
-      }
-    } catch {
-      // Ignore read error
-    }
-  }
-  return {
-    apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || null,
-    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || null,
-    firestoreDatabaseId:
-      process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)',
-  };
-}
-
-function readFirebaseApiKey(): string | null {
-  return readFirebaseServerConfig().apiKey;
-}
-
-function decodeFirestoreField(field: any): any {
-  if (!field || typeof field !== 'object') return undefined;
-  if ('stringValue' in field) return field.stringValue;
-  if ('booleanValue' in field) return field.booleanValue;
-  if ('integerValue' in field) return Number(field.integerValue);
-  if ('doubleValue' in field) return Number(field.doubleValue);
-  if ('nullValue' in field) return null;
-  if ('arrayValue' in field) {
-    return Array.isArray(field.arrayValue?.values)
-      ? field.arrayValue.values.map(decodeFirestoreField)
-      : [];
-  }
-  if ('mapValue' in field) {
-    const out: Record<string, any> = {};
-    for (const [k, v] of Object.entries(field.mapValue?.fields || {})) {
-      out[k] = decodeFirestoreField(v);
-    }
-    return out;
-  }
-  return undefined;
-}
-
-function decodeFirestoreDocument(docJson: any): Record<string, any> | null {
-  if (!docJson?.fields || typeof docJson.fields !== 'object') return null;
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(docJson.fields)) {
-    out[k] = decodeFirestoreField(v);
-  }
-  return out;
-}
-
-async function fetchFirestoreStaffAccessWithToken(
-  verifiedEmail: string,
-  idToken: string
-): Promise<{
+async function fetchSupabaseStaffAccessDirect(verifiedEmail: string): Promise<{
   staffAccess?: any;
   teacher?: any;
   proctor?: any;
 }> {
-  const fbCfg = readFirebaseServerConfig();
-  if (!fbCfg.projectId) return {};
-  const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    fbCfg.projectId
-  )}/databases/${encodeURIComponent(fbCfg.firestoreDatabaseId)}/documents`;
-  const headers = {
-    Authorization: `Bearer ${idToken}`,
-    'Content-Type': 'application/json',
-  };
-  const accessId = verifiedEmail.replace(/[^a-z0-9_-]/g, '_').slice(0, 128);
+  const client = getSupabaseServerClient();
+  if (!client) return {};
+  const accessId = sanitizeEmailId(verifiedEmail);
   const result: { staffAccess?: any; teacher?: any; proctor?: any } = {};
 
   try {
-    const saRes = await fetch(`${baseDocUrl}/staff_access/${encodeURIComponent(accessId)}`, { headers });
-    if (saRes.ok) {
-      result.staffAccess = decodeFirestoreDocument(await saRes.json());
+    const [saRes, tchRes, prcRes] = await Promise.all([
+      client.from(SUPABASE_TABLES.staff_access).select('*').eq('id', accessId).maybeSingle(),
+      client.from(SUPABASE_TABLES.teachers).select('*').ilike('email', verifiedEmail).limit(1).maybeSingle(),
+      client.from(SUPABASE_TABLES.proctors).select('*').ilike('email', verifiedEmail).limit(1).maybeSingle(),
+    ]);
+    if (saRes.data) {
+      result.staffAccess = {
+        ...saRes.data,
+        staffId: saRes.data.staff_id ?? saRes.data.staffId,
+      };
+    }
+    if (tchRes.data) {
+      result.teacher = tchRes.data.payload || tchRes.data;
+    }
+    if (prcRes.data) {
+      result.proctor = prcRes.data.payload || prcRes.data;
     }
   } catch {
-    // Ignore transient REST error
-  }
-
-  for (const colName of ['teachers', 'proctors'] as const) {
-    try {
-      const qRes = await fetch(`${baseDocUrl}:runQuery`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          structuredQuery: {
-            from: [{ collectionId: colName }],
-            where: {
-              fieldFilter: {
-                field: { fieldPath: 'email' },
-                op: 'EQUAL',
-                value: { stringValue: verifiedEmail },
-              },
-            },
-            limit: 1,
-          },
-        }),
-      });
-      if (qRes.ok) {
-        const rows: any[] = await qRes.json();
-        const firstDoc = Array.isArray(rows) ? rows.find(r => r?.document)?.document : null;
-        const decoded = decodeFirestoreDocument(firstDoc);
-        if (decoded) {
-          if (colName === 'teachers') result.teacher = decoded;
-          else result.proctor = decoded;
-        }
-      }
-    } catch {
-      // Ignore transient REST error
-    }
+    // Ignore transient Supabase query error
   }
 
   return result;
@@ -165,6 +77,35 @@ export function getHealthStats() {
 }
 
 export function registerApiRoutes(router: Router) {
+  // Cold-start Supabase hydration & Vercel serverless write-through persistence middleware
+  router.use('/api', async (req: Request, res: Response, next: NextFunction) => {
+    const p = req.path || '';
+    if (p !== '/health' && p !== '/school-logo') {
+      try {
+        await dbInstance.ensureHydratedFromSupabase();
+      } catch (err) {
+        console.warn('Supabase hydration warning:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method.toUpperCase())) {
+      const originalJson = res.json.bind(res);
+      res.json = ((body?: any) => {
+        dbInstance
+          .flushPendingSupabaseSync()
+          .catch(err => {
+            console.warn('Supabase write-through warning:', err instanceof Error ? err.message : err);
+          })
+          .finally(() => {
+            originalJson(body);
+          });
+        return res;
+      }) as Response['json'];
+    }
+
+    next();
+  });
+
   const requireAdminAuth = (req: Request, res: Response) => {
     const authHeader = String(req.headers.authorization || '').trim();
     const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
@@ -490,41 +431,39 @@ export function registerApiRoutes(router: Router) {
     res.status(400).json({ error: 'Peran tidak dikenali' });
   });
 
-  // 3a. Verified Google Staff Sign-In (Admin, Guru Mapel, Pengawas Full Online)
-  router.post('/api/auth/google-staff', async (req: Request, res: Response) => {
-    const { role, idToken } = req.body || {};
-    if (!idToken || typeof idToken !== 'string') {
-      return res.status(400).json({ error: 'Token ID Google wajib disertakan' });
+  // 3a. Verified Supabase Auth Staff Sign-In (Admin, Guru Mapel, Pengawas Full Online)
+  const handleSupabaseStaffAuth = async (req: Request, res: Response) => {
+    const { role, accessToken, idToken } = req.body || {};
+    const token = String(accessToken || idToken || '').trim();
+    if (!token) {
+      return res.status(400).json({ error: 'Token sesi Supabase Auth wajib disertakan' });
     }
     if (!['admin', 'guru', 'pengawas'].includes(String(role || ''))) {
-      return res.status(400).json({ error: 'Peran login Google tidak valid (harus admin, guru, atau pengawas)' });
+      return res.status(400).json({ error: 'Peran login staf tidak valid (harus admin, guru, atau pengawas)' });
     }
 
-    const apiKey = readFirebaseApiKey();
-    if (!apiKey) {
-      return res.status(503).json({ error: 'Konfigurasi Firebase Auth tidak ditemukan di server' });
+    if (!isSupabaseServerConfigured()) {
+      return res.status(503).json({
+        error: 'Konfigurasi Supabase belum diatur di server (SUPABASE_URL / VITE_SUPABASE_ANON_KEY).',
+      });
     }
 
     try {
-      const lookupRes = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ idToken }),
-        }
-      );
-
-      if (!lookupRes.ok) {
-        return res.status(401).json({ error: 'Verifikasi token Google gagal atau kedaluwarsa' });
+      const verified = await verifySupabaseAccessToken(token);
+      if (!verified || !verified.email) {
+        return res.status(401).json({ error: 'Verifikasi token Supabase Auth gagal atau kedaluwarsa' });
+      }
+      if (!verified.emailVerified) {
+        return res.status(401).json({ error: 'Akun Google / Supabase tidak memiliki email terverifikasi' });
       }
 
-      const lookupData: any = await lookupRes.json();
-      const gUser = Array.isArray(lookupData?.users) ? lookupData.users[0] : null;
-      const verifiedEmail = String(gUser?.email || '').trim().toLowerCase();
-      if (!gUser || !verifiedEmail || gUser.emailVerified !== true) {
-        return res.status(401).json({ error: 'Akun Google tidak memiliki email terverifikasi' });
-      }
+      const verifiedEmail = verified.email;
+      const displayName =
+        String(
+          verified.user.user_metadata?.full_name ||
+            verified.user.user_metadata?.name ||
+            verifiedEmail
+        ).trim() || verifiedEmail;
 
       const adminSummary = dbInstance.getAdminCredentialsSummary();
       const schoolProfile = dbInstance.getSchoolProfile();
@@ -538,7 +477,7 @@ export function registerApiRoutes(router: Router) {
 
       if (role === 'admin') {
         if (!adminEmails.has(verifiedEmail)) {
-          const remote = await fetchFirestoreStaffAccessWithToken(verifiedEmail, idToken);
+          const remote = await fetchSupabaseStaffAccessDirect(verifiedEmail);
           const sa = remote.staffAccess;
           const isCloudAdmin =
             sa &&
@@ -557,7 +496,7 @@ export function registerApiRoutes(router: Router) {
           token: dbInstance.issueStaffAuthToken('admin', 'adm-1', verifiedEmail),
           user: {
             id: 'adm-1',
-            name: gUser.displayName || adminSummary.displayName || 'Administrator CBT',
+            name: displayName || adminSummary.displayName || 'Administrator CBT',
             username: adminSummary.username || 'admin',
             email: verifiedEmail,
             role: 'admin',
@@ -569,7 +508,7 @@ export function registerApiRoutes(router: Router) {
         const teachers = dbInstance.getTeachers();
         let matched = teachers.find(t => (t.email || '').trim().toLowerCase() === verifiedEmail);
         if (!matched) {
-          const remote = await fetchFirestoreStaffAccessWithToken(verifiedEmail, idToken);
+          const remote = await fetchSupabaseStaffAccessDirect(verifiedEmail);
           const sa = remote.staffAccess;
           const saHasGuru =
             sa &&
@@ -583,7 +522,7 @@ export function registerApiRoutes(router: Router) {
             matched = {
               id: sa.staffId || `tch_${verifiedEmail.replace(/[^a-z0-9]/g, '_')}`,
               nip: '-',
-              name: sa.name || gUser.displayName || verifiedEmail,
+              name: sa.name || displayName,
               subject: 'Umum',
               email: verifiedEmail,
               status: 'Aktif',
@@ -598,7 +537,7 @@ export function registerApiRoutes(router: Router) {
             });
           }
           return res.status(403).json({
-            error: `Email Google ${verifiedEmail} belum terdaftar di Manajemen Data Guru. Hubungi Admin untuk melengkapi kolom email guru.`,
+            error: `Email ${verifiedEmail} belum terdaftar di Manajemen Data Guru. Hubungi Admin untuk melengkapi kolom email guru.`,
           });
         }
         if (matched.status === 'Nonaktif') {
@@ -627,7 +566,7 @@ export function registerApiRoutes(router: Router) {
           });
 
         if (!matched) {
-          const remote = await fetchFirestoreStaffAccessWithToken(verifiedEmail, idToken);
+          const remote = await fetchSupabaseStaffAccessDirect(verifiedEmail);
           const sa = remote.staffAccess;
           const saHasProctor =
             sa &&
@@ -640,7 +579,7 @@ export function registerApiRoutes(router: Router) {
           } else if (saHasProctor) {
             matched = {
               id: sa.staffId || `prc_${verifiedEmail.replace(/[^a-z0-9]/g, '_')}`,
-              name: sa.name || gUser.displayName || verifiedEmail,
+              name: sa.name || displayName,
               roomName: 'Semua Ruangan',
               code: 'PANITIA',
               email: verifiedEmail,
@@ -656,7 +595,7 @@ export function registerApiRoutes(router: Router) {
             });
           }
           return res.status(403).json({
-            error: `Email Google ${verifiedEmail} belum terdaftar pada data Pengawas Ruangan. Hubungi Admin untuk melengkapi email pengawas.`,
+            error: `Email ${verifiedEmail} belum terdaftar pada data Pengawas Ruangan. Hubungi Admin untuk melengkapi email pengawas.`,
           });
         }
 
@@ -670,10 +609,13 @@ export function registerApiRoutes(router: Router) {
         });
       }
     } catch (err: any) {
-      console.error('Google staff verification error:', err);
-      return res.status(500).json({ error: 'Gagal memverifikasi login Google staf' });
+      console.error('Supabase staff verification error:', err);
+      return res.status(500).json({ error: 'Gagal memverifikasi login Supabase staf' });
     }
-  });
+  };
+
+  router.post('/api/auth/google-staff', handleSupabaseStaffAuth);
+  router.post('/api/auth/supabase-staff', handleSupabaseStaffAuth);
 
   // 3a-2. Staff Access & Authorized Emails Directory (without passwords/PINs)
   router.get('/api/staff/authorized-emails', (_req: Request, res: Response) => {
@@ -2210,8 +2152,9 @@ export function registerApiRoutes(router: Router) {
   });
 
   // Expose local server mutation revision so Full Online Admin session can reconcile any Express-side writes to Firestore
-  router.get('/api/db/revision', (_req: Request, res: Response) => {
-    res.json(dbInstance.getMutationRevisionState());
+  router.get('/api/db/revision', (req: Request, res: Response) => {
+    const sinceParam = typeof req.query.since === 'string' ? Number(req.query.since) : undefined;
+    res.json(dbInstance.getMutationRevisionState(sinceParam));
   });
 
   // Reset Database (Exam Sessions only, Full, or Seed Sample)
@@ -2236,6 +2179,291 @@ export function registerApiRoutes(router: Router) {
       res.json({ ...result, deletedIds });
     } catch (err: any) {
       res.status(400).json({ error: err.message || 'Gagal mereset database' });
+    }
+  });
+
+  // 8b. Supabase Status, Lossless Firestore/JSON Migration & GitHub Snapshot Sync
+  router.get('/api/supabase/status', async (_req: Request, res: Response) => {
+    try {
+      const meta = getSupabaseServerMeta();
+      const ping = await pingSupabaseServer();
+      res.json({
+        ...meta,
+        ...ping,
+        githubConfigured: Boolean(process.env.GITHUB_TOKEN && process.env.GITHUB_REPO),
+        githubRepo: process.env.GITHUB_REPO || '',
+        githubBranch: process.env.GITHUB_BRANCH || 'main',
+        githubSnapshotPath: process.env.GITHUB_SNAPSHOT_PATH || 'data/cbt_db.json',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal memeriksa status Supabase' });
+    }
+  });
+
+  router.post('/api/supabase/migrate-local', async (req: Request, res: Response) => {
+    const adminAuth = requireAdminAuth(req, res);
+    if (!adminAuth) return;
+    if (!isSupabaseServerConfigured()) {
+      return res.status(503).json({
+        error: 'Supabase belum dikonfigurasi pada environment server (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).',
+      });
+    }
+    try {
+      const pruneMissing = Boolean(req.body?.pruneMissing);
+      const snapshot = dbInstance.getCanonicalSnapshotForMigration();
+      const staffDir = dbInstance.getStaffAccessDirectory().staffAccess.map(item => ({
+        ...item,
+        id: sanitizeEmailId(item.email),
+      }));
+      const report = await migrateSnapshotToSupabaseWithVerification(snapshot, {
+        sourceLabel: 'Database Server / Lokal (cbt_db.json)',
+        staffAccessList: staffDir,
+        adminAccount: dbInstance.getRawAdminAccountRecord(),
+        pruneMissing,
+      });
+      res.json({ success: report.integrityVerified, report });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal memigrasikan data lokal ke Supabase' });
+    }
+  });
+
+  router.post('/api/supabase/migrate-firestore', async (req: Request, res: Response) => {
+    const adminAuth = requireAdminAuth(req, res);
+    if (!adminAuth) return;
+    if (!isSupabaseServerConfigured()) {
+      return res.status(503).json({
+        error: 'Supabase belum dikonfigurasi pada environment server (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).',
+      });
+    }
+
+    const { mode, firestoreToken, projectId, databaseId, rawJson, pruneMissing } = req.body || {};
+    try {
+      let canonical;
+      let sourceLabel = 'Firestore REST API';
+      if (mode === 'json' && rawJson) {
+        canonical = normalizeCanonicalSnapshot(rawJson);
+        sourceLabel = 'Ekspor JSON Firestore / Backup';
+      } else if (firestoreToken && typeof firestoreToken === 'string') {
+        canonical = await pullSnapshotFromFirestoreRest({
+          bearerToken: firestoreToken,
+          projectId: typeof projectId === 'string' && projectId.trim() ? projectId.trim() : undefined,
+          databaseId: typeof databaseId === 'string' && databaseId.trim() ? databaseId.trim() : undefined,
+        });
+      } else {
+        return res.status(400).json({
+          error: 'Sertakan firestoreToken (mode rest) atau rawJson (mode json) untuk memulai migrasi.',
+        });
+      }
+
+      // Preserve existing admin/staff/student credentials when source snapshot does not contain newer ones
+      dbInstance.applyCanonicalSnapshot(canonical, dbInstance.getRawAdminAccountRecord(), {
+        suppressSupabasePush: true,
+      });
+      const mergedCanonical = dbInstance.getCanonicalSnapshotForMigration();
+      const staffDir = dbInstance.getStaffAccessDirectory().staffAccess.map(item => ({
+        ...item,
+        id: sanitizeEmailId(item.email),
+      }));
+
+      const report = await migrateSnapshotToSupabaseWithVerification(mergedCanonical, {
+        sourceLabel,
+        staffAccessList: staffDir,
+        adminAccount: dbInstance.getRawAdminAccountRecord(),
+        pruneMissing: Boolean(pruneMissing),
+      });
+
+      res.json({ success: report.integrityVerified, report });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal memigrasikan data Firestore ke Supabase' });
+    }
+  });
+
+  router.post('/api/supabase/pull', async (req: Request, res: Response) => {
+    const adminAuth = requireAdminAuth(req, res);
+    if (!adminAuth) return;
+    if (!isSupabaseServerConfigured()) {
+      return res.status(503).json({
+        error: 'Supabase belum dikonfigurasi pada environment server.',
+      });
+    }
+    try {
+      await dbInstance.ensureHydratedFromSupabase(true);
+      const snap = dbInstance.getCanonicalSnapshotForMigration();
+      res.json({
+        success: true,
+        counts: {
+          rooms: snap.rooms.length,
+          classes: snap.classes.length,
+          subjects: snap.subjects.length,
+          teachers: snap.teachers.length,
+          proctors: snap.proctors.length,
+          students: snap.students.length,
+          questions: snap.questions.length,
+          schedules: snap.schedules.length,
+          sessions: snap.sessions.length,
+          broadcasts: snap.broadcasts.length,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal menarik data terbaru dari Supabase' });
+    }
+  });
+
+  router.get('/api/github/snapshot', (_req: Request, res: Response) => {
+    const payload = dbInstance.getBackupPayload();
+    res.json({
+      github: {
+        configured: Boolean(process.env.GITHUB_TOKEN && process.env.GITHUB_REPO),
+        repo: process.env.GITHUB_REPO || '',
+        branch: process.env.GITHUB_BRANCH || 'main',
+        path: process.env.GITHUB_SNAPSHOT_PATH || 'data/cbt_db.json',
+      },
+      summary: payload.summary,
+      exportedAt: payload.exportedAt,
+    });
+  });
+
+  router.post('/api/github/snapshot', async (req: Request, res: Response) => {
+    const adminAuth = requireAdminAuth(req, res);
+    if (!adminAuth) return;
+
+    const action = String(req.body?.action || 'push').toLowerCase();
+    const ghToken = String(process.env.GITHUB_TOKEN || '').trim();
+    const ghRepo = String(process.env.GITHUB_REPO || '').trim();
+    const ghBranch = String(process.env.GITHUB_BRANCH || 'main').trim() || 'main';
+    const ghPath = String(process.env.GITHUB_SNAPSHOT_PATH || 'data/cbt_db.json')
+      .trim()
+      .replace(/^\/+/, '');
+
+    if (action === 'status') {
+      return res.json({
+        configured: Boolean(ghToken && ghRepo),
+        repo: ghRepo,
+        branch: ghBranch,
+        path: ghPath,
+      });
+    }
+
+    if (!ghToken || !ghRepo) {
+      return res.status(400).json({
+        error: 'Integrasi GitHub belum dikonfigurasi. Tambahkan GITHUB_TOKEN dan GITHUB_REPO pada environment Vercel/Server.',
+      });
+    }
+
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(ghRepo)) {
+      return res.status(400).json({
+        error: 'Format GITHUB_REPO tidak valid (harus berbentuk owner/nama-repo).',
+      });
+    }
+
+    const encodedPath = ghPath
+      .split('/')
+      .map(seg => encodeURIComponent(seg))
+      .join('/');
+    const apiBase = `https://api.github.com/repos/${ghRepo}/contents/${encodedPath}`;
+    const ghHeaders: Record<string, string> = {
+      Authorization: `Bearer ${ghToken}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'CBT-SMPN2-Situraja-Sync',
+      'Content-Type': 'application/json',
+    };
+
+    try {
+      const existingRes = await fetch(`${apiBase}?ref=${encodeURIComponent(ghBranch)}`, {
+        headers: ghHeaders,
+      });
+      let existingSha: string | undefined;
+      let existingContentBase64: string | undefined;
+      if (existingRes.ok) {
+        const meta: any = await existingRes.json();
+        existingSha = meta?.sha;
+        existingContentBase64 = meta?.content;
+      }
+
+      if (action === 'pull') {
+        if (!existingRes.ok || !existingContentBase64) {
+          return res.status(404).json({
+            error: `File snapshot ${ghPath} belum ditemukan di branch ${ghBranch} repositori ${ghRepo}.`,
+          });
+        }
+        const decodedJson = JSON.parse(
+          Buffer.from(String(existingContentBase64).replace(/\n/g, ''), 'base64').toString('utf-8')
+        );
+        const canonical = normalizeCanonicalSnapshot(decodedJson);
+        dbInstance.applyCanonicalSnapshot(canonical, dbInstance.getRawAdminAccountRecord(), {
+          suppressSupabasePush: true,
+        });
+        let report: any = null;
+        if (isSupabaseServerConfigured()) {
+          const merged = dbInstance.getCanonicalSnapshotForMigration();
+          const staffDir = dbInstance.getStaffAccessDirectory().staffAccess.map(item => ({
+            ...item,
+            id: sanitizeEmailId(item.email),
+          }));
+          report = await migrateSnapshotToSupabaseWithVerification(merged, {
+            sourceLabel: `GitHub (${ghRepo}/${ghPath}@${ghBranch})`,
+            staffAccessList: staffDir,
+            adminAccount: dbInstance.getRawAdminAccountRecord(),
+            pruneMissing: false,
+          });
+        }
+        return res.json({
+          success: true,
+          action: 'pull',
+          repo: ghRepo,
+          branch: ghBranch,
+          path: ghPath,
+          report,
+        });
+      }
+
+      // action === 'push': export current Supabase/server canonical state to GitHub repo
+      if (isSupabaseServerConfigured()) {
+        try {
+          const remote = await loadSnapshotFromSupabase();
+          if (!remote.isEmpty) {
+            dbInstance.applyCanonicalSnapshot(remote.data, remote.adminAccount, {
+              suppressSupabasePush: true,
+            });
+          }
+        } catch {
+          // Proceed with current server state if Supabase pull skipped
+        }
+      }
+
+      const payload = dbInstance.getBackupPayload();
+      const serialized = JSON.stringify(payload, null, 2);
+      const putRes = await fetch(apiBase, {
+        method: 'PUT',
+        headers: ghHeaders,
+        body: JSON.stringify({
+          message: `chore(cbt): snapshot database Supabase ${new Date().toISOString()}`,
+          content: Buffer.from(serialized, 'utf-8').toString('base64'),
+          branch: ghBranch,
+          ...(existingSha ? { sha: existingSha } : {}),
+        }),
+      });
+
+      if (!putRes.ok) {
+        const errBody = await putRes.text();
+        return res.status(putRes.status).json({
+          error: `GitHub commit gagal (${putRes.status}): ${errBody.slice(0, 200)}`,
+        });
+      }
+
+      const putData: any = await putRes.json();
+      res.json({
+        success: true,
+        action: 'push',
+        repo: ghRepo,
+        branch: ghBranch,
+        path: ghPath,
+        commitSha: putData?.commit?.sha || '',
+        commitUrl: putData?.commit?.html_url || '',
+        summary: payload.summary,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal menyinkronkan snapshot GitHub' });
     }
   });
 

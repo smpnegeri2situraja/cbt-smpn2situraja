@@ -19,7 +19,7 @@ import {
   subscribeRealtimeStream,
   activateScheduleByProctor,
 } from '../utils/api.ts';
-import { signInWithFirebaseGoogle } from '../firebase.ts';
+import { signInWithSupabaseGoogle } from '../supabase.ts';
 import {
   CloudSyncStatusSnapshot,
   forceFlushCloudSync,
@@ -158,13 +158,13 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
     setCloudConnecting(true);
     setCloudConnectError(null);
     try {
-      await signInWithFirebaseGoogle();
+      await signInWithSupabaseGoogle('pengawas');
       await refreshCloudConnectionAndListeners();
       if (cloudSyncState.pendingCount > 0) {
         await forceFlushCloudSync();
       }
     } catch (err: any) {
-      setCloudConnectError(err?.message || 'Gagal menghubungkan akun Google Cloud Firestore.');
+      setCloudConnectError(err?.message || 'Gagal menghubungkan akun Google Supabase.');
     } finally {
       setCloudConnecting(false);
     }
@@ -461,7 +461,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
         </div>
       </div>
 
-      {/* Full Online Cloud Firestore Status Strip */}
+      {/* Full Online Supabase Cloud Status Strip */}
       <div className="bg-white rounded-2xl px-4 py-3 border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
         <div className="flex items-center gap-2.5">
           {cloudSyncState.online && cloudSyncState.staffAuthorized && cloudSyncState.realtimeListenerActive ? (
@@ -473,19 +473,19 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
             <span className="font-semibold text-slate-900">
               {!cloudSyncState.online
                 ? 'Offline (Antrean Lokal Aktif)'
-                : !cloudSyncState.firebaseAuthenticated
+                : !cloudSyncState.supabaseAuthenticated
                 ? 'Server Real-Time Aktif (Tanpa Admin)'
                 : !cloudSyncState.staffAuthorized
-                ? 'Email Google Belum Terdaftar sebagai Pengawas/Admin'
+                ? 'Email Akun Belum Terdaftar sebagai Pengawas/Admin'
                 : cloudSyncState.state === 'syncing'
-                ? 'Menyinkronkan ke Firestore...'
-                : 'Terhubung Real-Time ke Cloud Firestore'}
+                ? 'Menyinkronkan ke Supabase...'
+                : 'Terhubung Real-Time ke Supabase PostgreSQL'}
             </span>
             <span className="block text-[11px] text-slate-500">
-              {cloudSyncState.firebaseEmail
-                ? `Akun Cloud: ${cloudSyncState.firebaseEmail}`
+              {cloudSyncState.supabaseEmail
+                ? `Akun Cloud: ${cloudSyncState.supabaseEmail}`
                 : proctor.email
-                ? `Email terdaftar: ${proctor.email} · Opsional hubungkan Google untuk sinkronisasi Firestore.`
+                ? `Email terdaftar: ${proctor.email} · Opsional hubungkan Google untuk sinkronisasi Supabase.`
                 : 'Pemantauan ruang, token, & buka kunci langsung aktif via server tanpa menunggu Admin.'}
               {cloudSyncState.pendingCount > 0 && ` · ${cloudSyncState.pendingCount} antrean`}
             </span>
@@ -493,7 +493,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {(!cloudSyncState.firebaseAuthenticated || !cloudSyncState.staffAuthorized) && (
+          {(!cloudSyncState.supabaseAuthenticated || !cloudSyncState.staffAuthorized) && (
             <button
               type="button"
               disabled={cloudConnecting}
@@ -501,7 +501,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
               className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
             >
               <Cloud className="w-3.5 h-3.5" />
-              <span>{cloudConnecting ? 'Menghubungkan...' : 'Hubungkan Google Cloud'}</span>
+              <span>{cloudConnecting ? 'Menghubungkan...' : 'Hubungkan Supabase'}</span>
             </button>
           )}
           {cloudSyncState.pendingCount > 0 && cloudSyncState.online && cloudSyncState.staffAuthorized && (

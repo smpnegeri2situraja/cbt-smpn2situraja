@@ -42,7 +42,7 @@ import {
   SAFE_VERCEL_CHUNK_BYTES,
   tryParseJsonResponse,
 } from './httpSafe.ts';
-import { firebaseConfigMeta } from '../firebase.ts';
+import { supabaseConfigMeta } from '../supabase.ts';
 import { DEFAULT_DINAS_LOGO, DEFAULT_SCHOOL_LOGO } from './defaultLogos.ts';
 
 const FALLBACK_SYSTEM_CONFIG: SystemConfig = {
@@ -72,22 +72,28 @@ const FALLBACK_SYSTEM_CONFIG: SystemConfig = {
 };
 
 function buildFallbackDbConfig(): DatabaseConnectionConfig {
+  const host = (() => {
+    try {
+      return supabaseConfigMeta.url ? new URL(supabaseConfigMeta.url).hostname : 'db.supabase.co';
+    } catch {
+      return 'db.supabase.co';
+    }
+  })();
   return {
-    engine: 'firebase_firestore',
-    host: 'firestore.googleapis.com',
-    port: 443,
-    databaseName: firebaseConfigMeta.firestoreDatabaseId || '(default)',
-    username: 'firebase-admin',
-    password: '••••••••••••',
-    connectionString: `firestore://${firebaseConfigMeta.projectId}/${firebaseConfigMeta.firestoreDatabaseId || '(default)'}`,
-    apiKey: firebaseConfigMeta.apiKey || '',
-    projectId: firebaseConfigMeta.projectId,
+    engine: 'supabase_postgres',
+    host,
+    port: 5432,
+    databaseName: 'postgres',
+    username: 'postgres',
+    password: '',
+    connectionString: supabaseConfigMeta.url || `https://${supabaseConfigMeta.projectRef}.supabase.co`,
+    projectId: supabaseConfigMeta.projectRef,
     ssl: true,
     maxPoolSize: 1000,
     timeoutMs: 3000,
-    status: 'CONNECTED',
+    status: supabaseConfigMeta.configured ? 'CONNECTED' : 'STANDBY',
     lastChecked: new Date().toISOString(),
-    activeDriverName: `Google Firebase Firestore (${firebaseConfigMeta.projectId})`,
+    activeDriverName: `Supabase PostgreSQL (${supabaseConfigMeta.projectRef})`,
     concurrencyCapacity: 1000,
     latencyMs: 15,
   };
@@ -339,15 +345,17 @@ export async function loginUser(role: string, username: string, password?: strin
 
 export async function loginStaffWithGoogle(
   role: 'admin' | 'guru' | 'pengawas',
-  idToken: string
+  accessToken: string
 ): Promise<LoginResponse> {
-  const res = await fetch('/api/auth/google-staff', {
+  const res = await fetch('/api/auth/supabase-staff', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role, idToken }),
+    body: JSON.stringify({ role, accessToken, idToken: accessToken }),
   });
-  return parseApiJson<LoginResponse>(res, 'Login Google staf gagal diverifikasi');
+  return parseApiJson<LoginResponse>(res, 'Login akun Supabase / Google staf gagal diverifikasi');
 }
+
+export const loginStaffWithSupabase = loginStaffWithGoogle;
 
 export async function fetchStudents(page = 1, limit = 50, search = '', classFilter = '', shiftFilter = '') {
   await ensureCloudMirrorHydrated();
@@ -451,7 +459,6 @@ export async function bulkUpdateStudentPassword(
     res,
     'Gagal memperbarui password siswa'
   );
-  await commitCloudMutationOnline({ scopes: ['students'] });
   return data;
 }
 
@@ -517,7 +524,6 @@ export async function bulkUpdateTeacherPassword(password: string): Promise<{ suc
     res,
     'Gagal memperbarui password guru'
   );
-  await commitCloudMutationOnline({ scopes: ['teachers'] });
   return data;
 }
 
@@ -531,7 +537,6 @@ export async function bulkUpdateProctorPassword(password: string): Promise<{ suc
     res,
     'Gagal memperbarui password pengawas'
   );
-  await commitCloudMutationOnline({ scopes: ['proctors'] });
   return data;
 }
 
@@ -1150,7 +1155,7 @@ export async function syncExamSessionData(
   const data = await parseApiJson<any>(res, 'Gagal sinkronisasi data ujian ke database');
   if (data?.session) {
     upsertCloudMirrorRecord('sessions', data.session);
-    notifyCloudMutation({ upserts: [{ collection: 'sessions', record: data.session }], immediate: true });
+    notifyCloudMutation({ upserts: [{ collection: 'sessions', record: data.session }] });
   }
   return data;
 }
@@ -1562,14 +1567,14 @@ export async function saveDatabaseConfig(config: Partial<DatabaseConnectionConfi
   try {
     const res = await fetch('/api/db/config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getStaffAuthHeaders() },
       body: JSON.stringify(config),
     });
     const parsed = await tryParseJsonResponse<any>(res);
     if (!res.ok) {
-      if (mergedFallback.engine === 'firebase_firestore') {
+      if (mergedFallback.engine === 'supabase_postgres') {
         applySnapshotToCloudMirror({ dbConfig: mergedFallback });
-        updateCloudSyncEngine('firebase_firestore');
+        updateCloudSyncEngine('supabase_postgres');
         await commitCloudMutationOnline({
           upserts: [{ collection: 'cbt_configs', record: { id: 'database', configType: 'database', payload: mergedFallback } }],
         });
@@ -1587,9 +1592,9 @@ export async function saveDatabaseConfig(config: Partial<DatabaseConnectionConfi
     }
     return data;
   } catch (err) {
-    if (mergedFallback.engine === 'firebase_firestore') {
+    if (mergedFallback.engine === 'supabase_postgres') {
       applySnapshotToCloudMirror({ dbConfig: mergedFallback });
-      updateCloudSyncEngine('firebase_firestore');
+      updateCloudSyncEngine('supabase_postgres');
       await commitCloudMutationOnline({
         upserts: [{ collection: 'cbt_configs', record: { id: 'database', configType: 'database', payload: mergedFallback } }],
       });
@@ -1934,7 +1939,7 @@ export async function updateAdminCredentials(payload: {
 }): Promise<{ success: boolean; account: AdminCredentialsSummary }> {
   const res = await fetch('/api/admin/credentials', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...getStaffAuthHeaders() },
     body: JSON.stringify(payload),
   });
   const data = await parseApiJson<{ success: boolean; account: AdminCredentialsSummary }>(
@@ -1944,3 +1949,107 @@ export async function updateAdminCredentials(payload: {
   await commitCloudMutationOnline({ scopes: ['staff_access'] });
   return data;
 }
+
+export interface SupabaseServerStatusResponse {
+  configured: boolean;
+  url: string;
+  projectRef: string;
+  hasServiceRoleKey: boolean;
+  hasAnonKey: boolean;
+  connected: boolean;
+  latencyMs: number;
+  error?: string;
+  counts?: Record<string, number>;
+  githubConfigured?: boolean;
+  githubRepo?: string;
+  githubBranch?: string;
+  githubSnapshotPath?: string;
+}
+
+export interface SupabaseMigrationReport {
+  sourceLabel: string;
+  migratedAt: string;
+  latencyMs: number;
+  checksumBefore: string;
+  checksumAfter: string;
+  integrityVerified: boolean;
+  rowCounts: Array<{
+    table: string;
+    expected: number;
+    actual: number;
+    match: boolean;
+  }>;
+  warnings: string[];
+}
+
+export async function fetchSupabaseStatus(): Promise<SupabaseServerStatusResponse> {
+  const res = await fetch('/api/supabase/status');
+  return parseApiJson<SupabaseServerStatusResponse>(res, 'Gagal memeriksa status server Supabase');
+}
+
+export async function migrateLocalDbToSupabase(pruneMissing = false): Promise<{
+  success: boolean;
+  report: SupabaseMigrationReport;
+}> {
+  const res = await fetch('/api/supabase/migrate-local', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getStaffAuthHeaders() },
+    body: JSON.stringify({ pruneMissing }),
+  });
+  return parseApiJson(res, 'Gagal memigrasikan database lokal ke Supabase');
+}
+
+export async function migrateFirestoreToSupabase(payload: {
+  mode: 'rest' | 'json';
+  firestoreToken?: string;
+  projectId?: string;
+  databaseId?: string;
+  rawJson?: any;
+  pruneMissing?: boolean;
+}): Promise<{
+  success: boolean;
+  report: SupabaseMigrationReport;
+}> {
+  const res = await fetch('/api/supabase/migrate-firestore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getStaffAuthHeaders() },
+    body: JSON.stringify(payload),
+  });
+  return parseApiJson(res, 'Gagal memigrasikan data Firestore ke Supabase');
+}
+
+export async function pullSupabaseToServer(): Promise<{
+  success: boolean;
+  counts: Record<string, number>;
+}> {
+  const res = await fetch('/api/supabase/pull', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getStaffAuthHeaders() },
+    body: JSON.stringify({}),
+  });
+  return parseApiJson(res, 'Gagal menarik snapshot terbaru dari Supabase');
+}
+
+export async function fetchGitHubSnapshotStatus(): Promise<{
+  github: {
+    configured: boolean;
+    repo: string;
+    branch: string;
+    path: string;
+  };
+  summary: Record<string, any>;
+  exportedAt: string;
+}> {
+  const res = await fetch('/api/github/snapshot');
+  return parseApiJson(res, 'Gagal memuat status snapshot GitHub');
+}
+
+export async function syncGitHubSnapshot(action: 'push' | 'pull'): Promise<any> {
+  const res = await fetch('/api/github/snapshot', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getStaffAuthHeaders() },
+    body: JSON.stringify({ action }),
+  });
+  return parseApiJson(res, `Gagal menjalankan sinkronisasi snapshot GitHub (${action})`);
+}
+

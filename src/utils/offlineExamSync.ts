@@ -115,7 +115,7 @@ export function updateOfflineAnswersSnapshot(
     ...existing,
     answers: { ...answers },
     doubtfulAnswers: { ...doubtfulAnswers },
-    dirtyAnswers: markDirty ? true : existing.dirtyAnswers,
+    dirtyAnswers: Boolean(markDirty),
     lastRemainingSeconds: remainingSeconds,
     session: {
       ...existing.session,
@@ -199,7 +199,10 @@ export function clearOfflineExamSnapshot(sessionId: string, studentId?: string):
   }
 }
 
-export async function flushOfflineExamQueue(sessionId: string): Promise<{
+export async function flushOfflineExamQueue(
+  sessionId: string,
+  options?: { urgentOnly?: boolean }
+): Promise<{
   synced: boolean;
   submitted: boolean;
   wasReset?: boolean;
@@ -212,6 +215,9 @@ export async function flushOfflineExamQueue(sessionId: string): Promise<{
   }
 
   const hasQueuedViolations = Array.isArray(snap.queuedViolations) && snap.queuedViolations.length > 0;
+  if (options?.urgentOnly && !snap.pendingFinish && !hasQueuedViolations) {
+    return { synced: true, submitted: false };
+  }
   if (!snap.dirtyAnswers && !hasQueuedViolations && !snap.pendingFinish) {
     return { synced: true, submitted: false };
   }

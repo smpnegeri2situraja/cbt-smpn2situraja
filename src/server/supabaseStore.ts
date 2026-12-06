@@ -26,9 +26,25 @@ export interface ServerAdminAccountRecord {
   updatedAt: number;
 }
 
-const RAW_URL = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
-const RAW_SERVICE_KEY = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-const RAW_ANON_KEY = String(process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+const RAW_URL = String(
+  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+const RAW_SERVICE_KEY = String(
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ''
+).trim();
+const RAW_ANON_KEY = String(
+  process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    ''
+).trim();
+const RAW_JWKS_URL = String(
+  process.env.SUPABASE_JWKS_URL || (RAW_URL ? `${RAW_URL}/auth/v1/.well-known/jwks.json` : '')
+).trim();
 const EFFECTIVE_KEY = RAW_SERVICE_KEY || RAW_ANON_KEY;
 
 export function isSupabaseServerConfigured(): boolean {
@@ -56,6 +72,7 @@ export function getSupabaseServerMeta() {
     serviceRoleActive: isSupabaseServiceRoleActive(),
     hasServiceRoleKey: isSupabaseServiceRoleActive(),
     url: RAW_URL,
+    jwksUrl: RAW_JWKS_URL,
     projectRef,
     hasAnonKey: Boolean(RAW_ANON_KEY),
     tables: SUPABASE_TABLES,
@@ -101,6 +118,20 @@ async function selectAllTableServer(colName: SupabaseCollectionName): Promise<an
   return results;
 }
 
+function classifySupabaseError(error: { code?: string; message?: string } | null | undefined) {
+  const code = String(error?.code || '').trim();
+  const msg = String(error?.message || '').trim();
+  const msgLower = msg.toLowerCase();
+  const needsSchemaSetup =
+    code === 'PGRST205' ||
+    msgLower.includes('could not find the table') ||
+    msgLower.includes('does not exist');
+  const needsGrantFix =
+    code === '42501' ||
+    msgLower.includes('permission denied');
+  return { code, msg, needsSchemaSetup, needsGrantFix };
+}
+
 export async function loadSnapshotFromSupabase(): Promise<{
   isEmpty: boolean;
   data: CanonicalCbtSnapshotData;
@@ -109,6 +140,24 @@ export async function loadSnapshotFromSupabase(): Promise<{
   const client = getSupabaseServerClient();
   if (!client) {
     throw new Error('Supabase server client belum terkonfigurasi.');
+  }
+
+  // Probe 1 lightweight table first so missing tables (PGRST205) or missing GRANT (42501)
+  // fail fast once instead of spawning 12 parallel failing table queries.
+  const preflight = await client.from(SUPABASE_TABLES.cbt_configs).select('id').limit(1);
+  if (preflight.error) {
+    const info = classifySupabaseError(preflight.error);
+    if (info.needsGrantFix) {
+      throw new Error(
+        `Izin akses PostgreSQL Supabase ditolak (42501: ${info.msg}). Jalankan GRANT role service_role & authenticated dari supabase/schema.sql di SQL Editor Supabase.`
+      );
+    }
+    if (info.needsSchemaSetup) {
+      throw new Error(
+        `Tabel Supabase belum dibuat (${info.code || 'PGRST205'}). Jalankan supabase/schema.sql di SQL Editor Supabase.`
+      );
+    }
+    throw new Error(`Supabase SELECT cbt_configs gagal: ${info.msg}`);
   }
 
   const [
@@ -294,6 +343,8 @@ export async function pingSupabaseServer(): Promise<{
   projectRef: string;
   counts?: Record<string, number>;
   error?: string;
+  needsSchemaSetup?: boolean;
+  needsGrantFix?: boolean;
 }> {
   const started = Date.now();
   const meta = getSupabaseServerMeta();
@@ -309,20 +360,30 @@ export async function pingSupabaseServer(): Promise<{
   }
   try {
     const [cfgRes, stdRes, qRes, schRes, sesRes] = await Promise.all([
-      client.from(SUPABASE_TABLES.cbt_configs).select('id', { count: 'exact', head: true }),
-      client.from(SUPABASE_TABLES.students).select('id', { count: 'exact', head: true }),
-      client.from(SUPABASE_TABLES.questions).select('id', { count: 'exact', head: true }),
-      client.from(SUPABASE_TABLES.schedules).select('id', { count: 'exact', head: true }),
-      client.from(SUPABASE_TABLES.sessions).select('id', { count: 'exact', head: true }),
+      client.from(SUPABASE_TABLES.cbt_configs).select('id', { count: 'exact' }).limit(1),
+      client.from(SUPABASE_TABLES.students).select('id', { count: 'exact' }).limit(1),
+      client.from(SUPABASE_TABLES.questions).select('id', { count: 'exact' }).limit(1),
+      client.from(SUPABASE_TABLES.schedules).select('id', { count: 'exact' }).limit(1),
+      client.from(SUPABASE_TABLES.sessions).select('id', { count: 'exact' }).limit(1),
     ]);
 
-    if (cfgRes.error) {
+    const firstError =
+      cfgRes.error || stdRes.error || qRes.error || schRes.error || sesRes.error;
+
+    if (firstError) {
+      const info = classifySupabaseError(firstError);
       return {
         connected: false,
         latencyMs: Math.max(1, Date.now() - started),
         serviceRoleActive: meta.serviceRoleActive,
         projectRef: meta.projectRef,
-        error: cfgRes.error.message,
+        needsSchemaSetup: info.needsSchemaSetup,
+        needsGrantFix: info.needsGrantFix,
+        error: info.needsGrantFix
+          ? 'Tabel Supabase sudah ada, namun izin role PostgreSQL (GRANT untuk service_role & authenticated) belum diberikan. Salin & jalankan ulang SQL GRANT atau supabase/schema.sql di SQL Editor Supabase.'
+          : info.needsSchemaSetup
+          ? 'Terhubung ke API Supabase, namun 13 tabel CBT belum dibuat. Jalankan skema SQL (supabase/schema.sql) di SQL Editor Supabase.'
+          : firstError.message,
       };
     }
 

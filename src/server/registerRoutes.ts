@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
+import path from 'path';
 import type { GoogleGenAI } from '@google/genai';
 import { dbInstance } from './db.ts';
 import type { Student, Teacher, Question, ExamSchedule, QuestionType, CognitiveLevel, BroadcastMessage } from '../types/cbt.ts';
@@ -83,8 +85,8 @@ export function registerApiRoutes(router: Router) {
     if (p !== '/health' && p !== '/school-logo') {
       try {
         await dbInstance.ensureHydratedFromSupabase();
-      } catch (err) {
-        console.warn('Supabase hydration warning:', err instanceof Error ? err.message : err);
+      } catch {
+        // Diagnostics captured on dbInstance.getSupabaseSyncDiagnostic()
       }
     }
 
@@ -93,8 +95,8 @@ export function registerApiRoutes(router: Router) {
       res.json = ((body?: any) => {
         dbInstance
           .flushPendingSupabaseSync()
-          .catch(err => {
-            console.warn('Supabase write-through warning:', err instanceof Error ? err.message : err);
+          .catch(() => {
+            // Diagnostics captured on dbInstance.getSupabaseSyncDiagnostic()
           })
           .finally(() => {
             originalJson(body);
@@ -2187,9 +2189,16 @@ export function registerApiRoutes(router: Router) {
     try {
       const meta = getSupabaseServerMeta();
       const ping = await pingSupabaseServer();
+      if (ping.connected) {
+        dbInstance.clearSupabaseBackoff();
+        await dbInstance.ensureHydratedFromSupabase();
+      }
+      const diag = dbInstance.getSupabaseSyncDiagnostic();
       res.json({
         ...meta,
         ...ping,
+        hydrated: diag.hydrated,
+        hydrationError: ping.connected ? null : diag.lastError || ping.error || null,
         githubConfigured: Boolean(process.env.GITHUB_TOKEN && process.env.GITHUB_REPO),
         githubRepo: process.env.GITHUB_REPO || '',
         githubBranch: process.env.GITHUB_BRANCH || 'main',
@@ -2197,6 +2206,37 @@ export function registerApiRoutes(router: Router) {
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Gagal memeriksa status Supabase' });
+    }
+  });
+
+  router.get('/api/supabase/schema-sql', (_req: Request, res: Response) => {
+    try {
+      const candidates = [
+        path.resolve(process.cwd(), 'supabase', 'schema.sql'),
+        path.resolve(process.cwd(), 'supabase', 'migrations', '0001_cbt_supabase_schema.sql'),
+      ];
+      const filePath = candidates.find(p => fs.existsSync(p));
+      if (!filePath) {
+        return res.status(404).json({ error: 'Berkas skema SQL Supabase tidak ditemukan di server.' });
+      }
+      const sql = fs.readFileSync(filePath, 'utf-8');
+      const grantSql = [
+        'grant usage on schema public to anon, authenticated, service_role;',
+        'grant all privileges on all tables in schema public to service_role;',
+        'grant all privileges on all sequences in schema public to service_role;',
+        'grant execute on function public.is_cbt_staff(text[]) to authenticated, service_role;',
+        'grant select, insert, update, delete on public.cbt_configs, public.staff_access, public.rooms, public.classes, public.subjects, public.teachers, public.proctors, public.students, public.questions, public.schedules, public.sessions, public.broadcasts to authenticated;',
+        'revoke all on public.admin_accounts from anon, authenticated;',
+        'grant all privileges on public.admin_accounts to service_role;',
+      ].join('\n');
+      res.json({
+        success: true,
+        filename: 'supabase/schema.sql',
+        sql,
+        grantSql,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Gagal membaca skema SQL Supabase' });
     }
   });
 

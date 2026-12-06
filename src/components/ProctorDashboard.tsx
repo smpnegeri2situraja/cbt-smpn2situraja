@@ -61,6 +61,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   const [selectedScheduleId, setSelectedScheduleId] = useState<string>('');
   const [roomFilter, setRoomFilter] = useState<string>(proctor.roomName || 'Semua Ruangan');
   const [sessions, setSessions] = useState<StudentExamSession[]>([]);
+  const safeSessions = Array.isArray(sessions) ? sessions : [];
   const [loading, setLoading] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'LOCKED' | 'IN_PROGRESS' | 'SUBMITTED'>('ALL');
@@ -185,7 +186,9 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   const loadSessions = async () => {
     try {
       const data = await fetchProctorSessions(selectedScheduleId || undefined, roomFilter);
-      setSessions(data);
+      if (Array.isArray(data)) {
+        setSessions(data);
+      }
     } catch (e) {
       console.warn('Failed to fetch proctor sessions:', e);
     }
@@ -306,7 +309,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   };
 
   // Filter sessions
-  const filteredSessions = sessions.filter(s => {
+  const filteredSessions = safeSessions.filter(s => {
     if (statusFilter !== 'ALL' && s.status !== statusFilter) return false;
     if (searchTerm.trim()) {
       const q = searchTerm.toLowerCase();
@@ -320,18 +323,18 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
   });
 
   // Calculate stats
-  const totalStudents = sessions.length;
-  const inProgressCount = sessions.filter(s => s.status === 'IN_PROGRESS').length;
-  const onlineLiveCount = sessions.filter(
+  const totalStudents = safeSessions.length;
+  const inProgressCount = safeSessions.filter(s => s.status === 'IN_PROGRESS').length;
+  const onlineLiveCount = safeSessions.filter(
     s =>
       s.status === 'IN_PROGRESS' &&
       s.connectionStatus !== 'OFFLINE' &&
       Boolean(s.lastSeenAt) &&
       nowTick - Number(s.lastSeenAt || 0) <= 45000
   ).length;
-  const lockedCount = sessions.filter(s => s.status === 'LOCKED').length;
-  const submittedCount = sessions.filter(s => s.status === 'SUBMITTED').length;
-  const totalViolations = sessions.reduce((acc, s) => acc + s.violations.length, 0);
+  const lockedCount = safeSessions.filter(s => s.status === 'LOCKED').length;
+  const submittedCount = safeSessions.filter(s => s.status === 'SUBMITTED').length;
+  const totalViolations = safeSessions.reduce((acc, s) => acc + (Array.isArray(s.violations) ? s.violations.length : 0), 0);
 
   // Daftar ruangan dinamis dari Data Ruang Ujian pada halaman Admin
   const roomOptions = useMemo(() => {
@@ -698,7 +701,7 @@ export const ProctorDashboard: React.FC<ProctorDashboardProps> = ({ proctor }) =
 
       {/* Exam Progress Visualization */}
       <ProctorProgressChart
-        sessions={sessions}
+        sessions={safeSessions}
         roomFilter={roomFilter}
         activeStatusFilter={statusFilter}
         onSelectStatusFilter={setStatusFilter}

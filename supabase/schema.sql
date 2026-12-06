@@ -4,32 +4,7 @@
 -- Jalankan file ini di Supabase Dashboard -> SQL Editor atau via Supabase CLI
 -- ============================================================================
 
--- 1. Helper Role Verification untuk Row Level Security (RLS)
-create or replace function public.is_cbt_staff(required_roles text[] default array['admin','panitia','guru','pengawas'])
-returns boolean
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select exists (
-    select 1
-    from public.staff_access sa
-    where lower(sa.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
-      and sa.status = 'Aktif'
-      and (
-        sa.role = any(required_roles)
-        or exists (
-          select 1
-          from jsonb_array_elements_text(coalesce(sa.roles, '[]'::jsonb)) as r(val)
-          where r.val = any(required_roles)
-        )
-      )
-  )
-  or lower(coalesce(auth.jwt() ->> 'email', '')) = 'smpnegeri2situraja@gmail.com';
-$$;
-
--- 2. Tabel Konfigurasi Sistem, Profil Sekolah, & Metadata Database
+-- 1. Tabel Konfigurasi Sistem, Profil Sekolah, & Metadata Database
 create table if not exists public.cbt_configs (
   id text primary key,
   config_type text not null,
@@ -250,10 +225,34 @@ create table if not exists public.admin_accounts (
 );
 
 -- ============================================================================
--- ROW LEVEL SECURITY (RLS)
+-- HELPER & ROW LEVEL SECURITY (RLS)
 -- Backend Vercel/Node memakai SUPABASE_SERVICE_ROLE_KEY (bypass RLS aman di server).
 -- Klien Browser (Anon / Authenticated Supabase Auth) dibatasi ketat oleh RLS berikut:
 -- ============================================================================
+
+create or replace function public.is_cbt_staff(required_roles text[] default array['admin','panitia','guru','pengawas'])
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.staff_access sa
+    where lower(sa.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+      and sa.status = 'Aktif'
+      and (
+        sa.role = any(required_roles)
+        or exists (
+          select 1
+          from jsonb_array_elements_text(coalesce(sa.roles, '[]'::jsonb)) as r(val)
+          where r.val = any(required_roles)
+        )
+      )
+  )
+  or lower(coalesce(auth.jwt() ->> 'email', '')) = 'smpnegeri2situraja@gmail.com';
+$$;
 
 alter table public.cbt_configs enable row level security;
 alter table public.staff_access enable row level security;
@@ -370,6 +369,32 @@ create policy "broadcasts_staff_write" on public.broadcasts for all to authentic
   with check (public.is_cbt_staff(array['admin','panitia','pengawas']));
 
 -- ============================================================================
+-- HAK AKSES ROLE POSTGRESQL (WAJIB UNTUK REST API & RLS SUPABASE)
+-- ============================================================================
+grant usage on schema public to anon, authenticated, service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+grant execute on function public.is_cbt_staff(text[]) to authenticated, service_role;
+
+grant select, insert, update, delete on
+  public.cbt_configs,
+  public.staff_access,
+  public.rooms,
+  public.classes,
+  public.subjects,
+  public.teachers,
+  public.proctors,
+  public.students,
+  public.questions,
+  public.schedules,
+  public.sessions,
+  public.broadcasts
+  to authenticated;
+
+revoke all on public.admin_accounts from anon, authenticated;
+grant all privileges on public.admin_accounts to service_role;
+
+-- ============================================================================
 -- AKTIFKAN REALTIME PUBLICATION UNTUK SINKRONISASI LANGSUNG
 -- ============================================================================
 do $$
@@ -383,8 +408,9 @@ begin
   ] loop
     begin
       execute format('alter publication supabase_realtime add table public.%I', tbl);
-    exception when duplicate_object then
-      null;
+    exception
+      when duplicate_object then null;
+      when undefined_object then null;
     end;
   end loop;
 end $$;

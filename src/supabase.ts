@@ -27,14 +27,24 @@ export type SupabaseTableKey = keyof typeof SUPABASE_TABLES;
 
 const envMeta = (typeof import.meta !== 'undefined' && (import.meta as any).env) || {};
 
-const rawSupabaseUrl = String(envMeta.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
-const rawSupabaseAnonKey = String(envMeta.VITE_SUPABASE_ANON_KEY || '').trim();
+const rawSupabaseUrl = String(
+  envMeta.VITE_SUPABASE_URL || envMeta.NEXT_PUBLIC_SUPABASE_URL || ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+const rawSupabaseAnonKey = String(
+  envMeta.VITE_SUPABASE_ANON_KEY ||
+    envMeta.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    envMeta.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    envMeta.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+).trim();
 
 export const isSupabaseConfigured = Boolean(
   rawSupabaseUrl &&
     rawSupabaseAnonKey &&
     !rawSupabaseUrl.includes('YOUR_PROJECT_REF') &&
-    !rawSupabaseAnonKey.includes('YOUR_SUPABASE_ANON_KEY')
+    !rawSupabaseAnonKey.includes('YOUR_SUPABASE_')
 );
 
 function extractProjectRef(url: string): string {
@@ -84,6 +94,10 @@ export function getSupabaseDomainDiagnostics() {
   const isVercelHost =
     currentHost === AUTHORIZED_VERCEL_DOMAIN || currentHost.endsWith('.vercel.app');
   const projectRef = supabaseConfigMeta.projectRef;
+  const hasRealRef = isSupabaseConfigured && projectRef !== 'cbt-smpn2-situraja';
+  const baseProjectUrl = hasRealRef
+    ? `https://supabase.com/dashboard/project/${projectRef}`
+    : 'https://supabase.com/dashboard/projects';
   return {
     currentHost,
     isVercelHost,
@@ -91,9 +105,10 @@ export function getSupabaseDomainDiagnostics() {
     supabaseUrl: supabaseConfigMeta.url,
     projectRef,
     configured: isSupabaseConfigured,
-    supabaseDashboardAuthUrl: `https://supabase.com/dashboard/project/${projectRef}/auth/url-configuration`,
-    supabaseDashboardProvidersUrl: `https://supabase.com/dashboard/project/${projectRef}/auth/providers`,
-    supabaseDashboardSqlUrl: `https://supabase.com/dashboard/project/${projectRef}/sql/new`,
+    supabaseDashboardCreateProjectUrl: 'https://supabase.com/dashboard/new',
+    supabaseDashboardAuthUrl: hasRealRef ? `${baseProjectUrl}/auth/url-configuration` : baseProjectUrl,
+    supabaseDashboardProvidersUrl: hasRealRef ? `${baseProjectUrl}/auth/providers` : baseProjectUrl,
+    supabaseDashboardSqlUrl: hasRealRef ? `${baseProjectUrl}/sql/new` : baseProjectUrl,
   };
 }
 
@@ -386,19 +401,42 @@ export async function testSupabaseConnection(): Promise<{
     };
   }
   try {
+    const session = await getCurrentSupabaseSession();
+    if (!session?.access_token && typeof fetch === 'function') {
+      const res = await fetch('/api/supabase/status');
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const latencyMs = Math.max(1, Math.round(now - started));
+      if (res.ok) {
+        const data: any = await res.json();
+        return {
+          connected: Boolean(data?.connected),
+          latencyMs: typeof data?.latencyMs === 'number' ? data.latencyMs : latencyMs,
+          offline: false,
+          configured: Boolean(data?.configured ?? true),
+          ...(data?.error ? { error: String(data.error) } : {}),
+        };
+      }
+    }
     const { error } = await supabase
       .from(SUPABASE_TABLES.cbt_configs)
-      .select('id', { head: true, count: 'exact' })
+      .select('id', { count: 'exact' })
       .limit(1);
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const latencyMs = Math.max(1, Math.round(now - started));
     if (error && !String(error.message || '').toLowerCase().includes('permission')) {
+      const msgLower = String(error.message || '').toLowerCase();
+      const isMissingTable =
+        error.code === 'PGRST205' ||
+        msgLower.includes('could not find the table') ||
+        msgLower.includes('does not exist');
       return {
         connected: false,
         latencyMs,
         offline: false,
         configured: true,
-        error: error.message,
+        error: isMissingTable
+          ? 'Tabel database belum dibuat di proyek Supabase ini. Jalankan supabase/schema.sql di SQL Editor Supabase.'
+          : error.message,
       };
     }
     return {

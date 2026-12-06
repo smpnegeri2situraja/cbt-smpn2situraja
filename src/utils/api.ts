@@ -38,6 +38,7 @@ import {
 import {
   chunkArrayByBytes,
   estimateJsonByteSize,
+  parseApiArrayJson,
   parseApiJson,
   SAFE_VERCEL_CHUNK_BYTES,
   tryParseJsonResponse,
@@ -370,7 +371,12 @@ export async function fetchStudents(page = 1, limit = 50, search = '', classFilt
     shiftFilter,
   });
   const res = await fetch(`/api/students?${params.toString()}`);
-  return parseApiJson(res, 'Gagal memuat data siswa');
+  const parsed = await parseApiJson<any>(res, 'Gagal memuat data siswa');
+  return {
+    ...parsed,
+    students: Array.isArray(parsed?.students) ? parsed.students : [],
+    total: Number(parsed?.total) || 0,
+  };
 }
 
 export async function importStudentsBulk(students: Partial<Student>[]) {
@@ -573,7 +579,7 @@ export async function fetchSubjects(): Promise<Subject[]> {
     return getCloudMirrorSnapshot().subjects;
   }
   const res = await fetch('/api/subjects');
-  return parseApiJson<Subject[]>(res, 'Gagal memuat mata pelajaran');
+  return parseApiArrayJson<Subject>(res, 'Gagal memuat mata pelajaran');
 }
 
 export async function createSubject(sub: Partial<Subject>): Promise<Subject> {
@@ -627,7 +633,7 @@ export async function fetchTeachers(): Promise<Teacher[]> {
     return getCloudMirrorSnapshot().teachers;
   }
   const res = await fetch('/api/teachers');
-  return parseApiJson<Teacher[]>(res, 'Gagal memuat data guru');
+  return parseApiArrayJson<Teacher>(res, 'Gagal memuat data guru');
 }
 
 export async function createTeacher(tch: Partial<Teacher>): Promise<Teacher> {
@@ -729,7 +735,7 @@ export async function fetchProctors(): Promise<Proctor[]> {
     return getCloudMirrorSnapshot().proctors;
   }
   const res = await fetch('/api/proctors');
-  return parseApiJson<Proctor[]>(res, 'Gagal memuat data pengawas');
+  return parseApiArrayJson<Proctor>(res, 'Gagal memuat data pengawas');
 }
 
 export async function createProctor(prc: Partial<Proctor>): Promise<Proctor> {
@@ -792,7 +798,7 @@ export async function fetchRooms(): Promise<ExamRoom[]> {
     return getCloudMirrorSnapshot().rooms;
   }
   const res = await fetch('/api/rooms');
-  return parseApiJson<ExamRoom[]>(res, 'Gagal memuat ruangan');
+  return parseApiArrayJson<ExamRoom>(res, 'Gagal memuat ruangan');
 }
 
 export async function createRoom(room: Partial<ExamRoom>): Promise<ExamRoom> {
@@ -846,7 +852,7 @@ export async function fetchClasses(): Promise<ClassRoomGroup[]> {
     return getCloudMirrorSnapshot().classes;
   }
   const res = await fetch('/api/classes');
-  return parseApiJson<ClassRoomGroup[]>(res, 'Gagal memuat data kelas');
+  return parseApiArrayJson<ClassRoomGroup>(res, 'Gagal memuat data kelas');
 }
 
 export async function createClass(cls: Partial<ClassRoomGroup>): Promise<ClassRoomGroup> {
@@ -902,7 +908,7 @@ export async function fetchQuestions(subjectId?: string): Promise<Question[]> {
   }
   const url = subjectId ? `/api/questions?subjectId=${subjectId}` : '/api/questions';
   const res = await fetch(url);
-  return parseApiJson<Question[]>(res, 'Gagal memuat bank soal');
+  return parseApiArrayJson<Question>(res, 'Gagal memuat bank soal');
 }
 
 export async function createQuestion(q: Partial<Question>): Promise<Question> {
@@ -1045,7 +1051,7 @@ export async function fetchSchedules(): Promise<ExamSchedule[]> {
     return getCloudMirrorSnapshot().schedules;
   }
   const res = await fetch('/api/schedules');
-  return parseApiJson<ExamSchedule[]>(res, 'Gagal memuat jadwal ujian');
+  return parseApiArrayJson<ExamSchedule>(res, 'Gagal memuat jadwal ujian');
 }
 
 export async function createSchedule(sch: Partial<ExamSchedule>): Promise<ExamSchedule> {
@@ -1270,7 +1276,7 @@ export async function fetchProctorSessions(scheduleId?: string, roomName?: strin
   if (scheduleId) params.append('scheduleId', scheduleId);
   if (roomName) params.append('roomName', roomName);
   const res = await fetch(`/api/proctor/sessions?${params.toString()}`);
-  return parseApiJson<StudentExamSession[]>(res, 'Gagal memuat sesi ujian peserta');
+  return parseApiArrayJson<StudentExamSession>(res, 'Gagal memuat sesi ujian peserta');
 }
 
 export async function resetStudentSession(sessionId: string, proctorName: string, reason: string) {
@@ -1458,7 +1464,7 @@ export async function fetchBroadcastMessages(roomName?: string): Promise<Array<B
   }
   const url = roomName ? `/api/proctor/broadcasts?roomName=${encodeURIComponent(roomName)}` : '/api/proctor/broadcasts';
   const res = await fetch(url);
-  return parseApiJson(res, 'Gagal memuat pesan pengumuman');
+  return parseApiArrayJson(res, 'Gagal memuat pesan pengumuman');
 }
 
 export async function analyzeAIProctorSnapshot(sessionId: string, imageBase64: string) {
@@ -1476,7 +1482,7 @@ export async function fetchItemAnalysis(scheduleId: string): Promise<ItemAnalysi
     return computeCloudMirrorItemAnalysis(scheduleId);
   }
   const res = await fetch(`/api/analysis/items?scheduleId=${encodeURIComponent(scheduleId)}`);
-  return parseApiJson<ItemAnalysisData[]>(res, 'Gagal memuat analisis butir soal');
+  return parseApiArrayJson<ItemAnalysisData>(res, 'Gagal memuat analisis butir soal');
 }
 
 export async function saveEssayGrade(
@@ -1959,6 +1965,10 @@ export interface SupabaseServerStatusResponse {
   connected: boolean;
   latencyMs: number;
   error?: string;
+  needsSchemaSetup?: boolean;
+  needsGrantFix?: boolean;
+  hydrated?: boolean;
+  hydrationError?: string | null;
   counts?: Record<string, number>;
   githubConfigured?: boolean;
   githubRepo?: string;
@@ -1985,6 +1995,16 @@ export interface SupabaseMigrationReport {
 export async function fetchSupabaseStatus(): Promise<SupabaseServerStatusResponse> {
   const res = await fetch('/api/supabase/status');
   return parseApiJson<SupabaseServerStatusResponse>(res, 'Gagal memeriksa status server Supabase');
+}
+
+export async function fetchSupabaseSchemaSql(): Promise<{
+  success: boolean;
+  filename: string;
+  sql: string;
+  grantSql?: string;
+}> {
+  const res = await fetch('/api/supabase/schema-sql');
+  return parseApiJson(res, 'Gagal memuat skema SQL Supabase');
 }
 
 export async function migrateLocalDbToSupabase(pruneMissing = false): Promise<{

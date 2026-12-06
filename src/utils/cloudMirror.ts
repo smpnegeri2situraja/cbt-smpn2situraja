@@ -390,7 +390,19 @@ export function clearCloudMirrorCollection(key: CloudMirrorArrayKey): void {
 }
 
 export function getCloudMirrorSnapshot(): CloudMirrorDatabaseData {
-  return mirrorData;
+  return {
+    ...mirrorData,
+    rooms: Array.isArray(mirrorData.rooms) ? mirrorData.rooms : [],
+    classes: Array.isArray(mirrorData.classes) ? mirrorData.classes : [],
+    subjects: Array.isArray(mirrorData.subjects) ? mirrorData.subjects : [],
+    teachers: Array.isArray(mirrorData.teachers) ? mirrorData.teachers : [],
+    proctors: Array.isArray(mirrorData.proctors) ? mirrorData.proctors : [],
+    students: Array.isArray(mirrorData.students) ? mirrorData.students : [],
+    questions: Array.isArray(mirrorData.questions) ? mirrorData.questions : [],
+    schedules: Array.isArray(mirrorData.schedules) ? mirrorData.schedules : [],
+    sessions: Array.isArray(mirrorData.sessions) ? mirrorData.sessions : [],
+    broadcasts: Array.isArray(mirrorData.broadcasts) ? mirrorData.broadcasts : [],
+  };
 }
 
 export function queryCloudMirrorStudents(

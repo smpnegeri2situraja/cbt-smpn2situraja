@@ -36,10 +36,14 @@ interface ViolationAnalyticsChartProps {
 }
 
 export const ViolationAnalyticsChart: React.FC<ViolationAnalyticsChartProps> = ({
-  sessions,
-  schedules,
-  rooms = [],
+  sessions: rawSessions,
+  schedules: rawSchedules,
+  rooms: rawRooms = [],
 }) => {
+  const sessions = Array.isArray(rawSessions) ? rawSessions : [];
+  const schedules = Array.isArray(rawSchedules) ? rawSchedules : [];
+  const rooms = Array.isArray(rawRooms) ? rawRooms : [];
+
   const [selectedScheduleId, setSelectedScheduleId] = useState<string>('ALL');
   const [selectedRoom, setSelectedRoom] = useState<string>('ALL');
   const [activeChartTab, setActiveChartTab] = useState<'timeline' | 'room' | 'types' | 'classes'>('timeline');

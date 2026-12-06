@@ -175,6 +175,8 @@ class Database {
   private autoScheduleTimer: ReturnType<typeof setInterval> | null = null;
   private supabaseHydrated = false;
   private lastSupabaseHydrateAt = 0;
+  private supabaseHydrateBackoffUntil = 0;
+  private lastSupabaseHydrateError: string | null = null;
   private supabaseHydratePromise: Promise<void> | null = null;
   private pendingSupabaseScopes = new Set<string>();
   private pruneSupabaseScopes = new Set<string>();
@@ -252,10 +254,31 @@ class Database {
     }
   }
 
+  public clearSupabaseBackoff(): void {
+    this.supabaseHydrateBackoffUntil = 0;
+    this.lastSupabaseHydrateError = null;
+  }
+
+  public getSupabaseSyncDiagnostic(): {
+    hydrated: boolean;
+    lastHydratedAt: number;
+    lastError: string | null;
+  } {
+    return {
+      hydrated: this.supabaseHydrated,
+      lastHydratedAt: this.lastSupabaseHydrateAt,
+      lastError: this.lastSupabaseHydrateError,
+    };
+  }
+
   public async ensureHydratedFromSupabase(force = false): Promise<void> {
     if (!isSupabaseServerConfigured()) return;
+    const now = Date.now();
     const staleMs = IS_SERVERLESS ? 8_000 : 120_000;
-    if (!force && this.supabaseHydrated && Date.now() - this.lastSupabaseHydrateAt < staleMs) {
+    if (!force && this.supabaseHydrated && now - this.lastSupabaseHydrateAt < staleMs) {
+      return;
+    }
+    if (!force && now < this.supabaseHydrateBackoffUntil) {
       return;
     }
     if (this.supabaseHydratePromise) {
@@ -270,6 +293,8 @@ class Database {
           // Evaluate schedule timings against hydrated data without triggering initial cold-start write loop
           this.supabaseHydrated = true;
           this.lastSupabaseHydrateAt = Date.now();
+          this.supabaseHydrateBackoffUntil = 0;
+          this.lastSupabaseHydrateError = null;
         } else {
           // Supabase is empty: automatically seed initial school data into Supabase once
           const canonical = this.getCanonicalSnapshotForMigration();
@@ -285,9 +310,20 @@ class Database {
           });
           this.supabaseHydrated = true;
           this.lastSupabaseHydrateAt = Date.now();
+          this.supabaseHydrateBackoffUntil = 0;
+          this.lastSupabaseHydrateError = null;
         }
       } catch (err) {
-        console.warn('Supabase cold-start hydration skipped:', err instanceof Error ? err.message : err);
+        const msg = err instanceof Error ? err.message : String(err);
+        const msgLower = msg.toLowerCase();
+        const isSetupIssue =
+          msgLower.includes('permission denied') ||
+          msgLower.includes('42501') ||
+          msgLower.includes('pgrst205') ||
+          msgLower.includes('belum dibuat') ||
+          msgLower.includes('does not exist');
+        this.supabaseHydrateBackoffUntil = Date.now() + (isSetupIssue ? 120_000 : 15_000);
+        this.lastSupabaseHydrateError = msg;
       } finally {
         this.supabaseHydratePromise = null;
       }
@@ -384,12 +420,16 @@ class Database {
       this.pruneSupabaseScopes.clear();
       return;
     }
+    if (!this.supabaseHydrated && Date.now() < this.supabaseHydrateBackoffUntil) {
+      return;
+    }
     if (this.supabaseFlushPromise) {
       return this.supabaseFlushPromise;
     }
     if (this.pendingSupabaseScopes.size === 0) return;
 
     this.supabaseFlushPromise = (async () => {
+      let hadError = false;
       while (this.pendingSupabaseScopes.size > 0) {
         const scopes = Array.from(this.pendingSupabaseScopes);
         const pruneSet = new Set(this.pruneSupabaseScopes);
@@ -397,18 +437,33 @@ class Database {
         this.pruneSupabaseScopes.clear();
 
         if (scopes.includes('all')) {
-          await this.syncSingleScopeToSupabase('all', pruneSet.has('all') || pruneSet.size > 0);
+          try {
+            await this.syncSingleScopeToSupabase('all', pruneSet.has('all') || pruneSet.size > 0);
+          } catch (err) {
+            hadError = true;
+            const msg = err instanceof Error ? err.message : String(err);
+            this.supabaseHydrateBackoffUntil = Date.now() + 60_000;
+            this.lastSupabaseHydrateError = msg;
+          }
           continue;
         }
         for (const s of scopes) {
           try {
             await this.syncSingleScopeToSupabase(s, pruneSet.has(s));
           } catch (err) {
-            console.warn(`Supabase write-through (${s}) warning:`, err instanceof Error ? err.message : err);
+            hadError = true;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.toLowerCase().includes('permission denied') || msg.includes('42501')) {
+              this.supabaseHydrateBackoffUntil = Date.now() + 120_000;
+              this.lastSupabaseHydrateError = msg;
+            }
           }
         }
       }
-      this.lastSupabaseHydrateAt = Date.now();
+      if (!hadError) {
+        this.lastSupabaseHydrateError = null;
+        this.lastSupabaseHydrateAt = Date.now();
+      }
     })().finally(() => {
       this.supabaseFlushPromise = null;
     });

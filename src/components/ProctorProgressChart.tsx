@@ -102,11 +102,12 @@ const BreakdownTooltip = ({ active, payload, label }: any) => {
 };
 
 export const ProctorProgressChart: React.FC<ProctorProgressChartProps> = ({
-  sessions,
+  sessions: rawSessions,
   roomFilter,
   activeStatusFilter,
   onSelectStatusFilter,
 }) => {
+  const sessions = Array.isArray(rawSessions) ? rawSessions : [];
   const [groupBy, setGroupBy] = useState<'class' | 'room'>('class');
 
   const stats = useMemo(() => {

@@ -76,6 +76,7 @@ import {
   resetExamAttemptFromScratch,
   subscribeRealtimeStream,
   fetchSupabaseStatus,
+  fetchSupabaseSchemaSql,
   migrateLocalDbToSupabase,
   migrateFirestoreToSupabase,
   pullSupabaseToServer,
@@ -248,6 +249,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [activeTab, allowedTabSet]);
   const [sessions, setSessions] = useState<StudentExamSession[]>([]);
+  const safeSessions = Array.isArray(sessions) ? sessions : [];
   const [health, setHealth] = useState<ServerHealthStats | null>(null);
   const [copiedPortalLink, setCopiedPortalLink] = useState(false);
 
@@ -334,6 +336,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [supabasePullLoading, setSupabasePullLoading] = useState(false);
   const [supabasePullNotice, setSupabasePullNotice] = useState<string | null>(null);
   const [supabaseActionError, setSupabaseActionError] = useState<string | null>(null);
+  const [schemaSqlCopied, setSchemaSqlCopied] = useState(false);
+  const [grantSqlCopied, setGrantSqlCopied] = useState(false);
   const [supabaseServerStatus, setSupabaseServerStatus] = useState<SupabaseServerStatusResponse | null>(null);
   const [migrationLoading, setMigrationLoading] = useState(false);
   const [migrationReport, setMigrationReport] = useState<SupabaseMigrationReport | null>(null);
@@ -670,11 +674,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const loadStudents = async () => {
     try {
       const res = await fetchStudents(page, limit, searchStd, classFilter, shiftFilter);
-      setStudents(res.students);
-      setTotalStudents(res.total);
-      if (res.classes) setAvailableClasses(res.classes);
-      if (res.rooms) setAvailableRooms(res.rooms);
-      if (res.shifts) setAvailableShifts(res.shifts);
+      setStudents(Array.isArray(res?.students) ? res.students : []);
+      setTotalStudents(Number(res?.total) || 0);
+      if (Array.isArray(res?.classes)) setAvailableClasses(res.classes);
+      if (Array.isArray(res?.rooms)) setAvailableRooms(res.rooms);
+      if (Array.isArray(res?.shifts)) setAvailableShifts(res.shifts);
     } catch (e) {
       console.warn('Failed to load students:', e);
     }
@@ -699,18 +703,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         fetchQuestions(),
         fetchClasses(),
       ]);
-      schedulesRef.current = schList;
+      const validSch = Array.isArray(schList) ? schList : [];
+      schedulesRef.current = validSch;
       lastTokenNextChangeAtRef.current = cfg?.tokenNextChangeAt;
-      setSchedules(schList);
-      setSubjects(subList);
-      setProctors(prcList);
-      setTeachers(tchList);
-      setConfig(cfg);
-      setSessions(sessList);
-      if (roomList) setRooms(roomList);
-      if (prof) setSchoolProfile(prof);
-      if (qList) setQuestionsList(qList);
-      if (clsList) setClasses(clsList);
+      setSchedules(validSch);
+      if (Array.isArray(subList)) setSubjects(subList);
+      if (Array.isArray(prcList)) setProctors(prcList);
+      if (Array.isArray(tchList)) setTeachers(tchList);
+      if (cfg && typeof cfg === 'object') setConfig(cfg);
+      setSessions(Array.isArray(sessList) ? sessList : []);
+      if (Array.isArray(roomList)) setRooms(roomList);
+      if (prof && typeof prof === 'object') setSchoolProfile(prof);
+      if (Array.isArray(qList)) setQuestionsList(qList);
+      if (Array.isArray(clsList)) setClasses(clsList);
 
       // Sync browser timezone offset into config so server auto-schedule matches school wall clock (Admin only)
       const browserTz = new Date().getTimezoneOffset();
@@ -726,11 +731,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const refreshSchedulesAndTokenState = async () => {
     try {
-      const [latestSchedules, latestConfig] = await Promise.all([
+      const [latestSchedulesRaw, latestConfig] = await Promise.all([
         fetchSchedules(),
         fetchConfig(),
       ]);
-      const prevSchedules = schedulesRef.current;
+      const latestSchedules = Array.isArray(latestSchedulesRaw) ? latestSchedulesRaw : [];
+      const prevSchedules = Array.isArray(schedulesRef.current) ? schedulesRef.current : [];
       const changedSchedules = latestSchedules.filter(nextSch => {
         const prevSch = prevSchedules.find(p => p.id === nextSch.id);
         return !prevSch || prevSch.status !== nextSch.status || prevSch.token !== nextSch.token;
@@ -741,7 +747,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       schedulesRef.current = latestSchedules;
       lastTokenNextChangeAtRef.current = latestConfig?.tokenNextChangeAt;
       setSchedules(latestSchedules);
-      setConfig(latestConfig);
+      if (latestConfig && typeof latestConfig === 'object') setConfig(latestConfig);
       if (prevSchedules.length > 0 && changedSchedules.length > 0) {
         notifyCloudMutation({
           upserts: [
@@ -808,14 +814,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         ev.type === 'session_reset' ||
         ev.type === 'db_update'
       ) {
-        fetchProctorSessions().then(setSessions).catch(() => {});
+        fetchProctorSessions()
+          .then(list => {
+            if (Array.isArray(list)) setSessions(list);
+          })
+          .catch(() => {});
       }
       if (ev.type === 'schedule_update' || ev.type === 'config_update') {
         refreshSchedulesAndTokenState();
       }
     });
     const interval = setInterval(() => {
-      fetchProctorSessions().then(setSessions).catch(() => {});
+      fetchProctorSessions()
+        .then(list => {
+          if (Array.isArray(list)) setSessions(list);
+        })
+        .catch(() => {});
       fetchServerHealth().then(setHealth).catch(() => {});
       refreshSchedulesAndTokenState();
     }, 4000);
@@ -843,8 +857,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         fetchProctorSessions(),
         fetchSchedules(),
       ]);
-      setSessions(latestSessions);
-      setSchedules(latestSchedules);
+      if (Array.isArray(latestSessions)) setSessions(latestSessions);
+      if (Array.isArray(latestSchedules)) setSchedules(latestSchedules);
     } catch {
       // ignore transient refresh errors
     } finally {
@@ -892,7 +906,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         'Tes diselesaikan paksa (Force Close) oleh Administrator CBT';
       const res = await forceFinishExamSession(forceFinishModalSession.id, actorName, reason);
       const updatedSess = res.session;
-      setSessions(prev => prev.map(s => (s.id === updatedSess.id ? updatedSess : s)));
+      setSessions(prev => (Array.isArray(prev) ? prev : []).map(s => (s.id === updatedSess.id ? updatedSess : s)));
       const refreshedList = await fetchProctorSessions().catch(() => null);
       if (Array.isArray(refreshedList)) {
         setSessions(refreshedList);
@@ -922,7 +936,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         resetAttemptReason.trim() ||
         'Kendala perangkat peserta — pengerjaan direset mulai dari awal oleh Administrator CBT';
       await resetExamAttemptFromScratch(targetId, actorName, reason);
-      setSessions(prev => prev.filter(s => s.id !== targetId));
+      setSessions(prev => (Array.isArray(prev) ? prev : []).filter(s => s.id !== targetId));
       const refreshedList = await fetchProctorSessions().catch(() => null);
       if (Array.isArray(refreshedList)) {
         setSessions(refreshedList);
@@ -1185,6 +1199,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     } finally {
       setSupabaseAuthLoading(false);
+    }
+  };
+
+  const handleCopySupabaseSchemaSql = async () => {
+    setSupabaseActionError(null);
+    try {
+      const res = await fetchSupabaseSchemaSql();
+      if (res?.sql && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(res.sql);
+        setSchemaSqlCopied(true);
+        setTimeout(() => setSchemaSqlCopied(false), 3500);
+      }
+    } catch (err: any) {
+      setSupabaseActionError(formatSupabaseErrorMsg(err, 'Gagal menyalin skema SQL Supabase'));
+    }
+  };
+
+  const handleCopySupabaseGrantSql = async () => {
+    setSupabaseActionError(null);
+    try {
+      const res = await fetchSupabaseSchemaSql();
+      const textToCopy = res?.grantSql || res?.sql;
+      if (textToCopy && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(textToCopy);
+        setGrantSqlCopied(true);
+        setTimeout(() => setGrantSqlCopied(false), 3500);
+      }
+    } catch (err: any) {
+      setSupabaseActionError(formatSupabaseErrorMsg(err, 'Gagal menyalin perintah SQL GRANT Supabase'));
     }
   };
 
@@ -3878,9 +3921,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <Radio className="w-4 h-4" />
                     <span>Monitoring &amp; Kunci</span>
                   </div>
-                  {sessions.filter(s => s.status === 'LOCKED').length > 0 ? (
+                  {safeSessions.filter(s => s.status === 'LOCKED').length > 0 ? (
                     <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-mono font-bold animate-pulse">
-                      {sessions.filter(s => s.status === 'LOCKED').length} Kunci
+                      {safeSessions.filter(s => s.status === 'LOCKED').length} Kunci
                     </span>
                   ) : (
                     <span
@@ -3890,7 +3933,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           : 'bg-slate-100 text-slate-600'
                       }`}
                     >
-                      {sessions.filter(s => s.status === 'IN_PROGRESS').length}
+                      {safeSessions.filter(s => s.status === 'IN_PROGRESS').length}
                     </span>
                   )}
                 </button>
@@ -3936,9 +3979,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <Activity className="w-4 h-4" />
                     <span>Grafik Pelanggaran</span>
                   </div>
-                  {sessions.reduce((acc, s) => acc + (s.violations || []).length, 0) > 0 && (
+                  {safeSessions.reduce((acc, s) => acc + (s.violations || []).length, 0) > 0 && (
                     <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-mono font-bold">
-                      {sessions.reduce((acc, s) => acc + (s.violations || []).length, 0)}
+                      {safeSessions.reduce((acc, s) => acc + (s.violations || []).length, 0)}
                     </span>
                   )}
                 </button>
@@ -4075,12 +4118,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {allowedTabSet.has('siswa') && activeTab === 'siswa' && (
         <div className="space-y-6">
           {/* Quick Violation Alert Banner */}
-          {sessions.some(s => (s.violations || []).length > 0) && (
+          {safeSessions.some(s => (s.violations || []).length > 0) && (
             <div className="p-3.5 bg-rose-50 border-2 border-rose-200 rounded-2xl flex items-center justify-between text-xs shadow-2xs">
               <div className="flex items-center space-x-2.5">
                 <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
                 <span className="text-slate-800 font-medium">
-                  Terdeteksi <b>{sessions.reduce((acc, s) => acc + (s.violations || []).length, 0)} insiden pelanggaran layar</b> (termasuk tab-switching &amp; keluar fullscreen) selama sesi aktif.
+                  Terdeteksi <b>{safeSessions.reduce((acc, s) => acc + (s.violations || []).length, 0)} insiden pelanggaran layar</b> (termasuk tab-switching &amp; keluar fullscreen) selama sesi aktif.
                 </span>
               </div>
               {allowedTabSet.has('analitik') && (
@@ -7060,7 +7103,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* TAB 4B: REAL-TIME MONITORING & ADMIN UNLOCK */}
       {allowedTabSet.has('monitoring') && activeTab === 'monitoring' && (() => {
-        const monitoringBaseSessions = sessions.filter(s => {
+        const monitoringBaseSessions = safeSessions.filter(s => {
           if (monitoringScheduleId !== 'ALL' && s.scheduleId !== monitoringScheduleId) return false;
           if (monitoringRoomFilter !== 'ALL' && s.roomName !== monitoringRoomFilter) return false;
           return true;
@@ -7085,7 +7128,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const roomFilterOptions = Array.from(
           new Set([
             ...rooms.map(r => r.name).filter(Boolean),
-            ...sessions.map(s => s.roomName).filter(Boolean),
+            ...safeSessions.map(s => s.roomName).filter(Boolean),
           ])
         ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
@@ -7523,7 +7566,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* TAB 5: VIOLATION ANALYTICS (RECHARTS TELEMETRY) */}
       {allowedTabSet.has('analitik') && activeTab === 'analitik' && (
-        <ViolationAnalyticsChart sessions={sessions} schedules={schedules} rooms={rooms} />
+        <ViolationAnalyticsChart sessions={safeSessions} schedules={schedules} rooms={rooms} />
       )}
 
       {/* TAB 6: SERVER HEALTH & PERFORMANCE MONITORING */}
@@ -7660,7 +7703,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <span>Koneksi Peserta Aktif</span>
                 </div>
                 <p className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
-                  Saat ini terdapat <b>{health?.activeSessions || sessions.filter(s => s.status === 'IN_PROGRESS').length} siswa online</b> mengerjakan soal secara real-time dari seluruh ruang ujian.
+                  Saat ini terdapat <b>{health?.activeSessions || safeSessions.filter(s => s.status === 'IN_PROGRESS').length} siswa online</b> mengerjakan soal secara real-time dari seluruh ruang ujian.
                 </p>
               </div>
 
@@ -8059,6 +8102,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {!diag.configured && (
+                                <a
+                                  href={diag.supabaseDashboardCreateProjectUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="px-2.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-semibold text-[10px] transition"
+                                >
+                                  + Buat Project Supabase ↗
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleCopySupabaseSchemaSql}
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-semibold text-[10px] border border-amber-300 transition cursor-pointer"
+                              >
+                                {schemaSqlCopied ? '✓ Skema SQL Tersalin!' : 'Salin Skema SQL (13 Tabel)'}
+                              </button>
                               <a
                                 href={diag.supabaseDashboardProvidersUrl}
                                 target="_blank"
@@ -8087,6 +8147,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                         );
                       })()}
+
+                      {supabaseServerStatus && !supabaseServerStatus.connected && supabaseServerStatus.error && (
+                        <div className="mt-2 p-3 bg-amber-50 border border-amber-300 rounded-xl text-[11px] text-amber-950 space-y-2">
+                          <div className="font-bold flex items-center space-x-1.5">
+                            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                            <span>
+                              {supabaseServerStatus.needsGrantFix
+                                ? 'Perlu Aktivasi Izin Tabel PostgreSQL (GRANT)'
+                                : supabaseServerStatus.needsSchemaSetup
+                                ? 'Tabel Database Supabase Belum Dibuat'
+                                : 'Koneksi Server ke Supabase Tertunda'}
+                            </span>
+                          </div>
+                          <p className="text-amber-900 leading-relaxed">{supabaseServerStatus.error}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {supabaseServerStatus.needsGrantFix && (
+                              <button
+                                type="button"
+                                onClick={handleCopySupabaseGrantSql}
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[10px] transition cursor-pointer"
+                              >
+                                {grantSqlCopied ? '✓ SQL GRANT Tersalin!' : 'Salin SQL Perbaikan Izin (GRANT)'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void fetchSupabaseStatus().then(setSupabaseServerStatus).catch(() => {})}
+                              className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 font-bold text-[10px] transition cursor-pointer"
+                            >
+                              Cek Ulang Status Supabase
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Google / Supabase Admin Auth */}

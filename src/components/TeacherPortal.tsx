@@ -1022,12 +1022,12 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
     fetchSchoolProfile().then(setSchoolProfile).catch(() => {});
 
     fetchSubjects().then(subList => {
-      setSubjects(subList);
-    });
+      if (Array.isArray(subList)) setSubjects(subList);
+    }).catch(() => {});
 
     fetchSchedules().then(schList => {
-      setSchedules(schList);
-    });
+      if (Array.isArray(schList)) setSchedules(schList);
+    }).catch(() => {});
 
     // Fetch all sessions across subjects for visual analytics
     fetchProctorSessions().then(sessList => {
@@ -1199,7 +1199,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
     setLoading(true);
     try {
       const list = await fetchQuestions(selectedSubjectId);
-      setQuestions(list);
+      if (Array.isArray(list)) setQuestions(list);
       void loadAllQuestions();
     } finally {
       setLoading(false);
@@ -1214,11 +1214,12 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
   useEffect(() => {
     if (selectedScheduleId) {
       fetchProctorSessions(selectedScheduleId).then(sessList => {
-        setSessions(sessList);
-        if (sessList.length > 0 && !selectedEssaySessionId) {
-          setSelectedEssaySessionId(sessList[0].id);
+        const valid = Array.isArray(sessList) ? sessList : [];
+        setSessions(valid);
+        if (valid.length > 0 && !selectedEssaySessionId) {
+          setSelectedEssaySessionId(valid[0].id);
         }
-      });
+      }).catch(() => {});
 
       // Refresh allSessions as well
       fetchProctorSessions().then(all => {
@@ -1228,7 +1229,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
       // Load Item Analysis
       setLoadingAnalysis(true);
       fetchItemAnalysis(selectedScheduleId)
-        .then(data => setItemAnalysis(data))
+        .then(data => setItemAnalysis(Array.isArray(data) ? data : []))
         .catch(() => setItemAnalysis([]))
         .finally(() => setLoadingAnalysis(false));
     }
@@ -1239,14 +1240,14 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
     const handleCloudUpdated = (e: any) => {
       const cols: string[] = Array.isArray(e?.detail?.collections) ? e.detail.collections : [];
       if (cols.includes('subjects')) {
-        fetchSubjects().then(setSubjects).catch(() => {});
+        fetchSubjects().then(list => { if (Array.isArray(list)) setSubjects(list); }).catch(() => {});
       }
       if (cols.includes('schedules')) {
-        fetchSchedules().then(setSchedules).catch(() => {});
+        fetchSchedules().then(list => { if (Array.isArray(list)) setSchedules(list); }).catch(() => {});
       }
       if (cols.includes('questions')) {
         if (selectedSubjectId) {
-          fetchQuestions(selectedSubjectId).then(setQuestions).catch(() => {});
+          fetchQuestions(selectedSubjectId).then(list => { if (Array.isArray(list)) setQuestions(list); }).catch(() => {});
         }
         fetchQuestions().then(list => {
           if (Array.isArray(list)) setAllQuestions(list);
@@ -1257,7 +1258,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
           if (Array.isArray(all)) setAllSessions(all);
         }).catch(() => {});
         if (selectedScheduleId) {
-          fetchProctorSessions(selectedScheduleId).then(setSessions).catch(() => {});
+          fetchProctorSessions(selectedScheduleId).then(list => { if (Array.isArray(list)) setSessions(list); }).catch(() => {});
         }
       }
       if (cols.includes('schoolProfile') || cols.includes('cbt_configs')) {
@@ -1313,8 +1314,8 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
       { scheduleId: selectedScheduleId || undefined },
       ev => {
         if (ev.type === 'schedule_update' || ev.type === 'config_update' || ev.type === 'db_update') {
-          fetchSchedules().then(setSchedules).catch(() => {});
-          fetchSubjects().then(setSubjects).catch(() => {});
+          fetchSchedules().then(list => { if (Array.isArray(list)) setSchedules(list); }).catch(() => {});
+          fetchSubjects().then(list => { if (Array.isArray(list)) setSubjects(list); }).catch(() => {});
         }
         if (
           ev.type === 'session_update' ||
@@ -1326,7 +1327,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
             if (Array.isArray(all)) setAllSessions(all);
           }).catch(() => {});
           if (selectedScheduleId) {
-            fetchProctorSessions(selectedScheduleId).then(setSessions).catch(() => {});
+            fetchProctorSessions(selectedScheduleId).then(list => { if (Array.isArray(list)) setSessions(list); }).catch(() => {});
           }
         }
       }
@@ -1564,9 +1565,10 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
   });
 
   // Schedule and Stats
+  const safeSessions = Array.isArray(sessions) ? sessions : [];
   const currentSchedule = schedules.find(s => s.id === selectedScheduleId);
   const kkm = currentSchedule?.kkm || 75;
-  const gradedSessions = sessions.filter(s => s.gradePercentage !== undefined);
+  const gradedSessions = safeSessions.filter(s => s.gradePercentage !== undefined);
   const avgScore = gradedSessions.length > 0
     ? Math.round(gradedSessions.reduce((acc, s) => acc + (s.gradePercentage || 0), 0) / gradedSessions.length)
     : 0;
@@ -1590,7 +1592,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
       // Reload sessions
       if (selectedScheduleId) {
         const refreshed = await fetchProctorSessions(selectedScheduleId);
-        setSessions(refreshed);
+        if (Array.isArray(refreshed)) setSessions(refreshed);
       }
       alert('Nilai esai dan umpan balik berhasil disimpan!');
     } catch (err: any) {
@@ -1600,7 +1602,7 @@ Pembahasan: 5^0 bernilai 1, bukan 0.
     }
   };
 
-  const activeEssaySession = sessions.find(s => s.id === selectedEssaySessionId);
+  const activeEssaySession = safeSessions.find(s => s.id === selectedEssaySessionId);
   const essayQuestions = questions.filter(q => q.type === 'uraian');
 
   // ==========================================
